@@ -6,7 +6,6 @@ import itertools
 import sys
 from unittest import skipIf as skipif, SkipTest
 
-
 try:
     import numpy as _np
 
