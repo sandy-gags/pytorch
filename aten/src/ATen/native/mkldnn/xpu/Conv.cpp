@@ -315,6 +315,11 @@ static at::Tensor view3d(const at::Tensor& tensor) {
 
 using namespace impl;
 
+static bool has_dense_strides(const Tensor& t, at::MemoryFormat fmt) {
+  auto ref = at::empty(t.sizes(), t.options().device(at::kCPU), fmt);
+  return t.strides() == ref.strides();
+};
+
 Tensor _convolution_out(
     Tensor& output_r,
     const Tensor& input_r,
@@ -387,6 +392,13 @@ Tensor _convolution_out(
   auto bias = bias_r.defined() ? bias_r.contiguous() : bias_r;
   input = input.contiguous(mfmt);
   weight = weight.contiguous(mfmt);
+  // ensure canonical strides
+  if (!has_dense_strides(input, mfmt)) {
+    input = input.clone(mfmt);
+  }
+  if (!has_dense_strides(weight, mfmt)) {
+    weight = weight.clone(mfmt);
+  }
   check_shape_forward(input, weight, bias, params, true);
 
   Tensor output;
@@ -594,6 +606,16 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward_overrideable(
   grad_output_ = grad_output_.contiguous(mfmt);
   weight_ = weight_.contiguous(mfmt);
   input_ = input_.contiguous(mfmt);
+  // ensure canonical strides
+  if (!has_dense_strides(grad_output_, mfmt)) {
+    grad_output_ = grad_output_.clone(mfmt);
+  }
+  if (!has_dense_strides(weight_, mfmt)) {
+    weight_ = weight_.clone(mfmt);
+  }
+  if (!has_dense_strides(input_, mfmt)) {
+    input_ = input_.clone(mfmt);
+  }
 
   auto opt = grad_output_.options();
   Tensor grad_input;
