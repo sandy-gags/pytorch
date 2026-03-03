@@ -79,9 +79,11 @@ mxfp8_grouped_mm_skip_msg = "MXFP8 grouped GEMM is only supported when PyTorch i
 EPS = 1e-12
 
 def _device_supports_scaled_mm_fp8(device):
-    if device not in ['cpu', 'xpu'] and (torch.cuda.is_available() and not PLATFORM_SUPPORTS_FP8):
+    if torch.cuda.is_available() and not PLATFORM_SUPPORTS_FP8:
         return False
-    return True
+    if torch.xpu.is_available():
+        return True
+    return False
 
 
 def amax_to_scale(
@@ -683,7 +685,7 @@ class TestFP8Matmul(TestCase):
                     self._test_tautological_mm(device, size=64, out_dtype=torch.bfloat16, x_cm=x_cm, y_cm=y_cm)
 
         with self.assertRaises(
-            AssertionError if (torch.version.hip or "xpu" in device or "cpu" in device)
+            AssertionError if (torch.version.hip or "xpu" in device)
             else RuntimeError
         ):
             self._test_tautological_mm(device, out_dtype=e5m2_type)
