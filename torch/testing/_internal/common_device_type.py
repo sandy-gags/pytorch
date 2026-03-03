@@ -317,7 +317,9 @@ def _update_param_kwargs(param_kwargs, name, value):
 
 class DeviceTypeTestBase(TestCase):
     device_type: str = "generic_device_type"
-
+    skipped_testcases = None  # type: Optional[dict[str, list[str]]]
+    op_decorators = None  # type: Optional[dict[str, list[DecorateInfo]]]
+    op_skips = None  # type: Optional[dict[str, list[DecorateInfo]]]
     # Flag to disable test suite early due to unrecoverable error such as CUDA error.
     _stop_test_suite = False
 
@@ -341,6 +343,42 @@ class DeviceTypeTestBase(TestCase):
     @rel_tol.setter
     def rel_tol(self, prec):
         self._tls.rel_tol = prec
+
+    @classmethod
+    def get_skipped_testcases(cls, test_class_name):
+        if (
+            cls.skipped_testcases
+            and test_class_name in cls.skipped_testcases
+            and cls.skipped_testcases[test_class_name] is not None
+        ):
+            return cls.skipped_testcases[test_class_name]
+        else:
+            return []
+
+    @classmethod
+    def update_op_list(cls, ops):
+        op_dict = {op.full_name: op for op in copy.deepcopy(ops.op_list)}
+
+        if cls.op_decorators is not None:
+            for op_name, decorators in cls.op_decorators.items():
+                for decorator in decorators:
+                    if cls.device_type == "privateuse1":
+                        decorator.device_type = torch._C._get_privateuse1_backend_name()
+                    else:
+                        decorator.device_type = cls.device_type
+                    op_dict[op_name].decorators += (decorator,)
+
+        if cls.op_skips is not None:
+            for op_name, skips in cls.op_skips.items():
+                for skip in skips:
+                    if cls.device_type == "privateuse1":
+                        skip.device_type = torch._C._get_privateuse1_backend_name()
+                    else:
+                        skip.device_type = cls.device_type
+                    op_dict[op_name].skips += (skip,)
+                    op_dict[op_name].decorators += (skip,)
+
+        ops.op_list = list(op_dict.values())
 
     # Returns a string representing the device that single device tests should use.
     # Note: single device tests use this device exclusively.
@@ -906,7 +944,10 @@ def instantiate_device_type_tests(
         except_for, only_for, include_lazy, allow_mps, allow_xpu
     ):
         class_name = generic_test_class.__name__ + base.device_type.upper()
-
+        skipped_testcases = base.get_skipped_testcases(generic_test_class.__name__)
+        if len(skipped_testcases) == 1 and skipped_testcases[0] == "*":
+            # If the test class is entirely skipped, we can skip creating the test class at all.
+            continue
         # type set to Any and suppressed due to unsupported runtime class:
         # https://github.com/python/mypy/wiki/Unsupported-Python-Features
         device_type_test_class: Any = type(class_name, (base, generic_test_class), {})
@@ -936,6 +977,8 @@ def instantiate_device_type_tests(
 
         for name in generic_members:
             if name in generic_tests:  # Instantiates test member
+                if name in skipped_testcases:
+                    continue
                 test = getattr(generic_test_class, name)
                 # XLA-compat shim (XLA's instantiate_test takes doesn't take generic_cls)
                 sig = inspect.signature(device_type_test_class.instantiate_test)
@@ -1084,6 +1127,7 @@ class ops(_TestParametrizer):
                 "instantiate_parametrized_tests()"
             )
 
+        device_cls.update_op_list(self)
         op = check_exhausted_iterator = object()
         for op in self.op_list:
             # Determine the set of dtypes to use.
