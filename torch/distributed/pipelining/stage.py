@@ -2,10 +2,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 import logging
 import operator
+import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, cast, Optional, TYPE_CHECKING, Union
+from typing import Any, cast, Optional, Union
 
 import torch
 import torch.distributed as dist
@@ -13,25 +14,32 @@ import torch.fx as fx
 import torch.nn as nn
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.distributed._composable.replicate_with_fsdp import replicate, ReplicateModule
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
+from torch.distributed.tensor import DTensor
 from torch.fx.node import Argument, map_aggregate
 from torch.nn.parallel import DistributedDataParallel
-
-
-if TYPE_CHECKING:
-    from torch.distributed.device_mesh import DeviceMesh
-
-from torch.distributed.tensor import DTensor
 
 from ._backward import stage_backward, stage_backward_input, stage_backward_weight
 from ._debug import map_debug_info
 from ._utils import (
     _DTensorMeta,
     _StageGradMeta,
+    _TensorMeta,
+    compare_tensor_metadata,
+    determine_inference_mode,
+    extract_mesh_cache_entries,
+    extract_tensor_meta,
     flatten_args,
+    has_any_dtensor,
+    InferenceMode,
+    normalize_to_tuple,
     PipeInfo,
     PipeliningDTensorError,
+    PipeliningShapeError,
+    TensorMeta,
     validate_dtensor_metadata,
+    validate_static_dtensor_grad_correspondence,
     validate_tensors_metadata,
 )
 
@@ -82,13 +90,17 @@ class _RootArgPlaceholder:
     Placeholder for model-level inputs.
     """
 
+    def __init__(self, value: torch.Tensor) -> None:
+        """Initialize with a tensor value and extract its meta tensor."""
+        self.meta = self._maybe_get_local_tensor(value)
+
     def _maybe_get_local_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         """Get local tensor from DTensor, or return tensor if already local."""
         if isinstance(tensor, DTensor):
             # For DTensors, store LOCAL shape since that's what's communicated
-            self.meta = tensor.to_local().to("meta")
+            return tensor.to_local().to("meta")
         else:
-            self.meta = tensor.to("meta")
+            return tensor.to("meta")
 
 
 class _RecvInfo:
@@ -101,7 +113,7 @@ class _RecvInfo:
         input_name: str,
         source: int,
         buffer: torch.Tensor,
-        dtensor_meta: Optional[_DTensorMeta] = None,
+        tensor_meta: Optional[TensorMeta] = None,
     ):
         # Name of this input
         self.input_name = input_name
@@ -109,14 +121,14 @@ class _RecvInfo:
         self.source = source
         # Buffer to receive the input into.
         self.buffer = buffer
-        # DTensor metadata for reconstruction (None for plain tensors)
-        self.dtensor_meta = dtensor_meta
+        # Tensor metadata for reconstruction (None for plain tensors without DTensor)
+        self.tensor_meta = tensor_meta
 
     def __repr__(self):
-        dtensor_info = (
-            f", dtensor={self.dtensor_meta is not None}" if self.dtensor_meta else ""
+        meta_info = (
+            f", has_meta={self.tensor_meta is not None}" if self.tensor_meta else ""
         )
-        return f"_RecvInfo(input={self.input_name}, source={self.source}, shape={self.buffer.size()}{dtensor_info})"
+        return f"_RecvInfo(input={self.input_name}, source={self.source}, shape={self.buffer.size()}{meta_info})"
 
 
 # An input can be either a received activation or a model input
@@ -129,8 +141,10 @@ class _StageOutputMeta:
     Metadata about stage outputs, transmitted during metadata inference.
     """
 
-    tensors_meta: tuple[torch.Tensor, ...]  # Shape/dtype metadata for each output
-    dtensor_metas: tuple[Optional[_DTensorMeta], ...]  # Per-output DTensor metadata
+    meta_tensors: tuple[torch.Tensor, ...]  # Example tensors for shape/dtype reference
+    metadata: tuple[
+        TensorMeta | None, ...
+    ]  # Per-output tensor metadata (DTensor or plain)
 
 
 def _make_tensor_from_meta(
@@ -241,8 +255,12 @@ class _PipelineStageBase(ABC):
         # DTensor support: mesh provider function for looking up DeviceMesh
         # Will be set by subclass or during inference
         self.get_mesh: (
-            Callable[[tuple[str, ...], tuple[int, ...] | None], DeviceMesh] | None
+            Callable[[tuple[str, ...], tuple[int, ...]], DeviceMesh] | None
         ) = None
+
+        # DTensor support: mesh cache for looking up DeviceMesh by (dim_names, shape)
+        # Populated from user-provided DTensors in static mode, or from get_mesh lookups
+        self._mesh_cache: dict[tuple[tuple[str, ...], tuple[int, ...]], DeviceMesh] = {}
 
     @property
     def has_backward(self) -> bool:
@@ -329,22 +347,22 @@ class _PipelineStageBase(ABC):
     def _prepare_infra(
         self,
         num_microbatches: int,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any] | None = None,
+        args: Optional[Union[tuple[Any, ...], _StageOutputMeta]],
+        kwargs: Optional[dict[str, Any]] = None,
         has_backward: bool = False,
-        loss_fn: Callable[..., torch.Tensor] | None = None,
-        target: torch.Tensor | None = None,
+        loss_fn: Optional[Callable[..., torch.Tensor]] = None,
+        target: Optional[torch.Tensor] = None,
         skip_backward_phase: bool = False,
-    ) -> "_StageOutputMeta | None":
+    ) -> Optional[_StageOutputMeta]:
         raise NotImplementedError
 
     def _run_backward_phase(
         self,
         num_microbatches: int,
-        loss_fn: Callable[..., torch.Tensor] | None = None,
-        target: torch.Tensor | None = None,
-        received_grad_meta: "_StageGradMeta | None" = None,
-    ) -> "_StageGradMeta | None":
+        loss_fn: Optional[Callable[..., torch.Tensor]] = None,
+        target: Optional[torch.Tensor] = None,
+        received_grad_meta: Optional[_StageGradMeta] = None,
+    ) -> Optional[_StageGradMeta]:
         """
         Run backward metadata inference and prepare backward infrastructure.
 
@@ -376,7 +394,7 @@ class _PipelineStageBase(ABC):
             )
 
         # Clear transient output grad DTensor metadata - now attached to _RecvInfo
-        self._outputs_grad_dtensor_meta = None
+        self._outputs_grad_tensor_meta = None
 
     @abstractmethod
     def _create_grad_recv_info(
@@ -437,7 +455,7 @@ class _PipelineStageBase(ABC):
         # See [Note: pipeline model output type]
         prev_stage_outputs = _normalize_model_output_as_tuple(prev_stage_outputs)
 
-        for info, tensor in zip(recv_infos, prev_stage_outputs):
+        for info, tensor in zip(recv_infos, prev_stage_outputs, strict=True):
             if not isinstance(tensor, (torch.Tensor, DTensor)):
                 raise AssertionError(
                     f"expected tensor values as outputs from prev stage, got {type(tensor)}"
@@ -452,8 +470,8 @@ class _PipelineStageBase(ABC):
                 # Detach to create a new autograd leaf
                 info.buffer = tensor.to_local().detach().requires_grad_(True)
                 # Ensure DTensor metadata is set
-                if info.dtensor_meta is None:
-                    info.dtensor_meta = _DTensorMeta.from_dtensor(tensor)
+                if info.tensor_meta is None:
+                    info.tensor_meta = _DTensorMeta.from_dtensor(tensor)
             else:
                 # We don't need to do a data copy here, since we can directly pass the activation tensor reference from
                 # one stage to the next.  However, we do need to mark the activation as a leaf tensor since it will serve
@@ -492,7 +510,7 @@ class _PipelineStageBase(ABC):
         if self.is_last:
             raise AssertionError("can't set bwd input if this stage is last")
         recv_infos = self.grad_recv_info[mb_index]
-        for info, tensor in zip(recv_infos, next_stage_bwd_outputs):
+        for info, tensor in zip(recv_infos, next_stage_bwd_outputs, strict=True):
             if tensor is None:
                 continue
             if not isinstance(tensor, (torch.Tensor, DTensor)):
@@ -583,7 +601,7 @@ class _PipelineStageBase(ABC):
         grads_input = self.bwd_cache.pop(bwd_chunk_id)
         # Validate backward output (input gradients) for DTensor metadata
         self._validate_bwd_output(grads_input)
-        for grad, grad_recv_stage in zip(grads_input, self.grad_send_info):
+        for grad, grad_recv_stage in zip(grads_input, self.grad_send_info, strict=True):
             if isinstance(grad, torch.Tensor) and grad_recv_stage is not None:
                 # Extract local tensor if DTensor
                 send_tensor = grad.to_local() if isinstance(grad, DTensor) else grad
@@ -662,15 +680,17 @@ class _PipelineStageBase(ABC):
             if isinstance(info, _RecvInfo):
                 local_tensor = info.buffer
 
-                if info.dtensor_meta is not None:
+                if info.tensor_meta is not None and isinstance(
+                    info.tensor_meta, _DTensorMeta
+                ):
                     # Reconstruct DTensor from local tensor + metadata
-                    mesh = self._get_mesh_for_dtensor_meta(info.dtensor_meta)
+                    mesh = self._get_mesh_for_dtensor_meta(info.tensor_meta)
                     activation = DTensor.from_local(
                         local_tensor,
                         device_mesh=mesh,
-                        placements=info.dtensor_meta.placements,
-                        shape=info.dtensor_meta.global_shape,
-                        stride=info.dtensor_meta.global_stride,
+                        placements=info.tensor_meta.placements,
+                        shape=info.tensor_meta.global_shape,
+                        stride=info.tensor_meta.global_stride,
                         run_check=False,
                     )
                     # DTensor.from_local creates a non-leaf tensor (via view_as),
@@ -681,7 +701,7 @@ class _PipelineStageBase(ABC):
                     # Validate the reconstructed DTensor against expected metadata
                     validate_dtensor_metadata(
                         f"Stage {self.stage_index} forward input {i} (reconstructed)",
-                        info.dtensor_meta,
+                        info.tensor_meta,
                         activation,
                     )
                 else:
@@ -705,7 +725,7 @@ class _PipelineStageBase(ABC):
         """
         recv_infos = self.grad_recv_info[bwd_chunk_id]
 
-        grads = []
+        grads: list[torch.Tensor | DTensor | None] = []
         for i, info in enumerate(recv_infos):
             if isinstance(info, _RecvInfo):
                 local_tensor = info.buffer
@@ -715,22 +735,24 @@ class _PipelineStageBase(ABC):
                     grads.append(None)
                     continue
 
-                if info.dtensor_meta is not None:
+                if info.tensor_meta is not None and isinstance(
+                    info.tensor_meta, _DTensorMeta
+                ):
                     # Reconstruct DTensor gradient from local tensor + metadata
-                    mesh = self._get_mesh_for_dtensor_meta(info.dtensor_meta)
+                    mesh = self._get_mesh_for_dtensor_meta(info.tensor_meta)
                     grad = DTensor.from_local(
                         local_tensor,
                         device_mesh=mesh,
-                        placements=info.dtensor_meta.placements,
-                        shape=info.dtensor_meta.global_shape,
-                        stride=info.dtensor_meta.global_stride,
+                        placements=info.tensor_meta.placements,
+                        shape=info.tensor_meta.global_shape,
+                        stride=info.tensor_meta.global_stride,
                         run_check=False,
                     )
 
                     # Validate the reconstructed DTensor against expected metadata
                     validate_dtensor_metadata(
                         f"Stage {self.stage_index} backward grad {i} (reconstructed)",
-                        info.dtensor_meta,
+                        info.tensor_meta,
                         grad,
                     )
                 else:
@@ -746,6 +768,11 @@ class _PipelineStageBase(ABC):
         """
         Get the DeviceMesh for a DTensor metadata object.
 
+        This method looks up the mesh using a cache keyed by (mesh_dim_names, mesh_shape).
+        The cache is populated from:
+        1. User-provided DTensors in static mode (during setup)
+        2. get_mesh callback lookups (cached for future use)
+
         Args:
             dtensor_meta: The DTensor metadata object
 
@@ -753,24 +780,30 @@ class _PipelineStageBase(ABC):
             The DeviceMesh for the DTensor
 
         Raises:
-            RuntimeError: If no mesh is available and get_mesh is not provided
+            RuntimeError: If mesh not found in cache and get_mesh is not provided
         """
-        # Check if mesh was provided directly in metadata (e.g., from static inference)
-        if dtensor_meta.mesh is not None:
-            return dtensor_meta.mesh
+        # Create cache key from mesh identification
+        cache_key = (dtensor_meta.mesh_dim_names, dtensor_meta.mesh_shape)
 
-        # Otherwise, use get_mesh function to look up
+        # Check cache first (populated from static DTensors or previous lookups)
+        if cache_key in self._mesh_cache:
+            return self._mesh_cache[cache_key]
+
+        # Not in cache - use get_mesh function to look up
         if self.get_mesh is None:
             raise RuntimeError(
-                f"Stage {self.stage_index}: DTensor metadata has no mesh and "
-                f"no get_mesh function was provided. Either:\n"
+                f"Stage {self.stage_index}: No mesh found in cache for "
+                f"dim_names={dtensor_meta.mesh_dim_names}, shape={dtensor_meta.mesh_shape} "
+                f"and no get_mesh function was provided. Either:\n"
                 f"1. Provide get_mesh function to PipelineStage, or\n"
-                f"2. Specify input_args/output_args as DTensors to provide the mesh automatically\n"
-                f"Requested mesh dim_names: {dtensor_meta.mesh_dim_names}"
+                f"2. Specify input_args/output_args as DTensors to populate the mesh cache"
             )
 
         try:
-            return self.get_mesh(dtensor_meta.mesh_dim_names, dtensor_meta.mesh_shape)
+            mesh = self.get_mesh(dtensor_meta.mesh_dim_names, dtensor_meta.mesh_shape)
+            # Cache for future lookups
+            self._mesh_cache[cache_key] = mesh
+            return mesh
         except Exception as e:
             raise RuntimeError(
                 f"Stage {self.stage_index}: Failed to look up mesh for "
@@ -1138,7 +1171,11 @@ class _PipelineStageBase(ABC):
         # Validate DTensor-specific metadata from _RecvInfo objects
         # This is the authoritative source (stage attributes are cleared after _prepare_infra)
         for i, (recv_info, arg) in enumerate(zip(expected_args, args, strict=True)):
-            if isinstance(recv_info, _RecvInfo) and recv_info.dtensor_meta is not None:
+            if (
+                isinstance(recv_info, _RecvInfo)
+                and recv_info.tensor_meta is not None
+                and isinstance(recv_info.tensor_meta, _DTensorMeta)
+            ):
                 if not isinstance(arg, DTensor):
                     raise PipeliningDTensorError(
                         f"Stage {self.stage_index} forward input {i}: "
@@ -1146,7 +1183,7 @@ class _PipelineStageBase(ABC):
                     )
                 validate_dtensor_metadata(
                     f"Stage {self.stage_index} forward input {i}",
-                    recv_info.dtensor_meta,
+                    recv_info.tensor_meta,
                     arg,
                 )
 
@@ -1162,7 +1199,7 @@ class _PipelineStageBase(ABC):
         )
 
         # Validate DTensor-specific metadata if available
-        outputs_dtensor_meta = getattr(self, "_outputs_dtensor_meta", None)
+        outputs_dtensor_meta = getattr(self, "_outputs_tensor_meta", None)
         if outputs_dtensor_meta is not None:
             for i, (dtensor_meta, output) in enumerate(
                 zip(outputs_dtensor_meta, outputs, strict=True)
@@ -1204,7 +1241,8 @@ class _PipelineStageBase(ABC):
         ):
             if (
                 isinstance(recv_info, _RecvInfo)
-                and recv_info.dtensor_meta is not None
+                and recv_info.tensor_meta is not None
+                and isinstance(recv_info.tensor_meta, _DTensorMeta)
                 and grad is not None
             ):
                 if not isinstance(grad, DTensor):
@@ -1214,7 +1252,7 @@ class _PipelineStageBase(ABC):
                     )
                 validate_dtensor_metadata(
                     f"Stage {self.stage_index} backward input (output_grad) {i}",
-                    recv_info.dtensor_meta,
+                    recv_info.tensor_meta,
                     grad,
                 )
 
@@ -1230,7 +1268,7 @@ class _PipelineStageBase(ABC):
         Args:
             input_grads: Gradients of this stage's inputs, to be sent to previous stage.
         """
-        inputs_grad_dtensor_meta = getattr(self, "_inputs_grad_dtensor_meta", None)
+        inputs_grad_dtensor_meta = getattr(self, "_inputs_grad_tensor_meta", None)
         if inputs_grad_dtensor_meta is None:
             return
 
@@ -1412,21 +1450,13 @@ class _PipelineStage(_PipelineStageBase):
     def _prepare_infra(
         self,
         num_microbatches: int,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any] | None = None,
+        args: Optional[Union[tuple[Any, ...], _StageOutputMeta]],
+        kwargs: Optional[dict[str, Any]] = None,
         has_backward: bool = False,
-        loss_fn: Callable[..., torch.Tensor] | None = None,
-        target: torch.Tensor | None = None,
+        loss_fn: Optional[Callable[..., torch.Tensor]] = None,
+        target: Optional[torch.Tensor] = None,
         skip_backward_phase: bool = False,
-    ) -> _StageOutputMeta | None:
-        """
-        Create send/recv infrastructures for activations (during forward)
-
-        Note: DTensor backward metadata inference is not supported for the traced
-        pipeline frontend (_PipelineStage). The skip_backward_phase parameter is
-        accepted for API compatibility but the backward phase is handled by the
-        base class _run_backward_phase method.
-        """
+    ) -> Optional[_StageOutputMeta]:
         # TODO(whc)
         # this method should be deleted once lazy buffer allocation is implemented
         # for now, it ignores args/kwargs because it should not need to do shape inference
@@ -1504,7 +1534,7 @@ class _PipelineStage(_PipelineStageBase):
         # `placeholders` are nodes internal to submod.
         # `self.node.args` are dependency nodes in the outer graph.
         # The two are 1:1.
-        for placeholder, arg_node in zip(placeholders, self.node.args):
+        for placeholder, arg_node in zip(placeholders, self.node.args, strict=True):
             # Create a receive buffer for this placeholder
             recv_info = create_recv_tensor(placeholder, arg_node)
             args_recv_info.append(recv_info)
@@ -1631,7 +1661,7 @@ class _PipelineStage(_PipelineStageBase):
                 f"{grad_src}",  # noqa: G004
                 grad_src,
                 _make_tensor_from_meta(example_value, self.device),
-                # Note: dtensor_meta is not populated for traced frontend.
+                # Note: tensor_meta is not populated for traced frontend.
                 # DTensor support requires manual PipelineStage frontend.
             )
 
@@ -1679,9 +1709,23 @@ class PipelineStage(_PipelineStageBase):
     PipelineStage assumes sequential partitioning of the model, i.e. the model is split into chunks where outputs from
     one chunk feed into inputs of the next chunk, with no skip connections.
 
-    PipelineStage performs runtime shape/dtype inference automatically by propagating the outputs from stage0 to
-    stage1 and so forth, in linear order.  To bypass shape inference, pass the `input_args` and `output_args` to each
-    PipelineStage instance.
+    PipelineStage supports both static and dynamic metadata inference:
+
+    **Static Metadata Inference:**
+
+    1. **Plain Tensor Mode** (input_args and output_args provided, no DTensors):
+       - Gradient shapes are inferred from tensor shapes
+       - input_grads/output_grads are ignored if provided
+
+    2. **DTensor Mode** (input_args and output_args provided with DTensors, plus input_grads and output_grads):
+       - All four arguments must be provided as tuples (use tuple of Nones for grads if not required)
+       - For each DTensor input/output with requires_grad=True, corresponding grad must be DTensor
+       - Mesh is extracted directly from provided DTensors
+
+    **Dynamic Metadata Inference:**
+
+    - If neither input_args nor output_args provided: Full runtime inference
+    - If DTensors present but grads not fully specified: Deferred mode (forward static, backward dynamic)
 
     Args:
         submodule (nn.Module): The PyTorch module wrapped by this stage.
@@ -1693,18 +1737,16 @@ class PipelineStage(_PipelineStageBase):
         output_args (Union[torch.Tensor, DTensor, Tuple], optional): The output arguments for the submodule.
             When DTensors are provided, their mesh is extracted and cached in metadata.
         output_grads (Union[torch.Tensor, DTensor, Tuple], optional): The gradient of outputs (received from next stage).
-            Required for static backward metadata specification when using DTensors. If not provided when DTensors
-            are present in input_args/output_args, backward metadata inference is deferred to runtime.
+            Required for static backward metadata when using DTensors. Must be tuple (use Nones for non-grad tensors).
         input_grads (Union[torch.Tensor, DTensor, Tuple], optional): The gradient of inputs (sent to previous stage).
-            Optional - if not provided but output_grads is provided, input gradients will be inferred.
+            Required for static backward metadata when using DTensors. Must be tuple (use Nones for non-grad tensors).
         group (dist.ProcessGroup, optional): The process group for distributed training. If None, default group.
         dw_builder (Optional[Callable[[], Callable[..., None]]): If provided, dw_builder will build a new dw_runner function
             that will the W action (input weights) for F, I, W (Fwd, Input, Weight) zero bubble schedules.
         get_mesh (Callable[[tuple[str, ...], tuple[int, ...] | None], DeviceMesh], optional): A function that returns
-            a DeviceMesh given mesh dimension names and optional layout. Required for non-first stages when inputs
-            are DTensors and not statically specified. The function signature is:
-            (dim_names: tuple[str, ...], layout: tuple[int, ...] | None) -> DeviceMesh.
-            If static input_args/output_args contain DTensors, get_mesh will be ignored (mesh is extracted from DTensors).
+            a DeviceMesh given mesh dimension names and optional layout. Required for dynamic/deferred DTensor inference.
+            The function signature is: (dim_names: tuple[str, ...], layout: tuple[int, ...] | None) -> DeviceMesh.
+            Ignored if static DTensor metadata is fully specified (mesh extracted from provided DTensors).
     """
 
     # Type alias for mesh provider function
@@ -1728,179 +1770,257 @@ class PipelineStage(_PipelineStageBase):
         self.inputs: list[torch.Tensor] | None = None
         self.inputs_meta: tuple[torch.Tensor, ...] | None = None
 
-        # Mesh provider function for looking up DeviceMesh by dim_names
+        # Mesh provider function for looking up DeviceMesh by dim_names (used in dynamic/deferred mode)
         self.get_mesh = get_mesh
 
-        # Transient DTensor metadata storage - used only during metadata inference.
-        # These are populated during inference and attached to _RecvInfo objects,
-        # then cleared. They should NOT be accessed after _prepare_infra
-        # and _prepare_backward_infra complete.
-        self._inputs_dtensor_meta: tuple[_DTensorMeta | None, ...] | None = None
-        self._outputs_dtensor_meta: tuple[_DTensorMeta | None, ...] | None = None
-        self._inputs_grad_dtensor_meta: tuple[_DTensorMeta | None, ...] | None = None
-        self._outputs_grad_dtensor_meta: tuple[_DTensorMeta | None, ...] | None = None
+        # ====================================================================
+        # Metadata storage (unified TensorMeta fields)
+        # These store extracted metadata from static args or are populated
+        # during runtime inference. After _prepare_infra completes, DTensor
+        # metadata is attached to _RecvInfo objects for DTensor reconstruction.
+        # Each entry can be either _TensorMeta (plain tensor) or _DTensorMeta.
+        # ====================================================================
+        self._inputs_tensor_meta: tuple[TensorMeta | None, ...] | None = None
+        self._outputs_tensor_meta: tuple[TensorMeta | None, ...] | None = None
+        self._inputs_grad_tensor_meta: tuple[TensorMeta | None, ...] | None = None
+        self._outputs_grad_tensor_meta: tuple[TensorMeta | None, ...] | None = None
 
-        # Track if we have any DTensors in static specification
-        has_static_dtensors = False
+        # ====================================================================
+        # Normalize all args to tuples
+        # ====================================================================
+        input_args_tuple = normalize_to_tuple(input_args)
+        output_args_tuple = normalize_to_tuple(output_args)
+        input_grads_tuple = normalize_to_tuple(input_grads)
+        output_grads_tuple = normalize_to_tuple(output_grads)
 
-        # Note: inputs and submod should ideally be on meta device. We decided not to assert this (yet) because it
-        # might be breaking for existing users.
-        if input_args is None:
-            if output_args is not None:
-                raise AssertionError(
-                    "If specifying output_args, input_args must also be specified. "
-                    "Otherwise, shape inference will be performed at runtime"
-                )
-        else:
-            # Normalize to tuple
-            input_args_tuple = (
-                (input_args,)
-                if isinstance(input_args, (torch.Tensor, DTensor))
-                else input_args
+        # ====================================================================
+        # Determine inference mode
+        # ====================================================================
+        self._inference_mode = determine_inference_mode(
+            stage_index,
+            input_args_tuple,
+            output_args_tuple,
+            input_grads_tuple,
+            output_grads_tuple,
+        )
+
+        logger.debug(
+            "%s Inference mode: %s",
+            self.log_prefix,
+            self._inference_mode.value,
+        )
+
+        # ====================================================================
+        # Extract metadata based on mode
+        # ====================================================================
+        if self._inference_mode == InferenceMode.STATIC_PLAIN_TENSOR:
+            # Type checker: we know these are not None because of mode detection
+            assert input_args_tuple is not None  # noqa: S101
+            assert output_args_tuple is not None  # noqa: S101
+            self._setup_static_plain_tensor_mode(input_args_tuple, output_args_tuple)
+
+        elif self._inference_mode == InferenceMode.STATIC_DTENSOR:
+            # Type checker: we know these are not None because of mode detection
+            assert input_args_tuple is not None  # noqa: S101
+            assert output_args_tuple is not None  # noqa: S101
+            assert input_grads_tuple is not None  # noqa: S101
+            assert output_grads_tuple is not None  # noqa: S101
+            self._setup_static_dtensor_mode(
+                input_args_tuple,
+                output_args_tuple,
+                input_grads_tuple,
+                output_grads_tuple,
             )
 
-            # Extract per-input DTensor metadata
-            self._inputs_dtensor_meta = tuple(
-                _DTensorMeta.from_dtensor(a) if isinstance(a, DTensor) else None
-                for a in input_args_tuple
-            )
+        elif self._inference_mode == InferenceMode.DEFERRED:
+            # Type checker: we know these are not None because of mode detection
+            assert input_args_tuple is not None  # noqa: S101
+            assert output_args_tuple is not None  # noqa: S101
+            self._setup_deferred_mode(input_args_tuple, output_args_tuple)
 
-            # Check if any input is a DTensor
-            if any(isinstance(a, DTensor) for a in input_args_tuple):
-                has_static_dtensors = True
-                if get_mesh is not None:
-                    logger.warning(
-                        "get_mesh function provided but input_args contains DTensors. "
-                        "The mesh will be obtained from DTensor inputs; get_mesh will be ignored."
-                    )
+        # DYNAMIC mode: no setup needed at construction, all done at runtime
 
-            # For buffer allocation, use local tensor shapes (extract local for DTensors)
-            self.inputs_meta = tuple(
-                a.to_local().to("meta") if isinstance(a, DTensor) else a.to("meta")
-                for a in input_args_tuple
-            )
-
-            if output_args is None:
-                # Infer output_args by running forward pass on meta tensors
-                # This works for both regular tensors and DTensors
-                if not has_static_dtensors:
-                    logger.warning(
-                        "Deprecation warning: passing input_args and performing init-time shape inference is deprecated. "
-                        "PipelineStage now supports runtime shape inference using the real inputs provided to schedule step(). "
-                        "Either delete `input_args` arg to `PipelineStage` to opt-into runtime shape inference, "
-                        "or additionally pass `output_args` to `PipelineStage` to fully override shape inference. "
-                    )
-                try:
-                    # Convert inputs to meta tensors for inference
-                    # For DTensors: create meta DTensor to preserve placement info
-                    meta_inputs = tuple(
-                        DTensor.from_local(
-                            a.to_local().to("meta"),
-                            device_mesh=a.device_mesh,
-                            placements=a.placements,
-                            shape=a.shape,
-                            stride=a.stride(),
-                            run_check=False,
-                        )
-                        if isinstance(a, DTensor)
-                        else a.to("meta")
-                        if isinstance(a, torch.Tensor)
-                        else a
-                        for a in input_args_tuple
-                    )
-                    with torch.no_grad():
-                        output_args = submodule(*meta_inputs)
-
-                except Exception as e:
-                    raise RuntimeError(
-                        "Failed to perform pipeline shape inference- are your inputs on the same device as your module?"
-                    ) from e
-
-            if output_args is None:
-                raise AssertionError(
-                    "If passing input_args, also pass output_args to override shape inference"
-                )
-
-            # Normalize output_args to tuple
-            output_args_tuple = (
-                (output_args,)
-                if isinstance(output_args, (torch.Tensor, DTensor))
-                else output_args
-            )
-
-            # Extract per-output DTensor metadata
-            self._outputs_dtensor_meta = tuple(
-                _DTensorMeta.from_dtensor(a) if isinstance(a, DTensor) else None
-                for a in output_args_tuple
-            )
-
-            # Check if any output is a DTensor
-            if any(isinstance(a, DTensor) for a in output_args_tuple):
-                has_static_dtensors = True
-
-            # For outputs meta, use local tensor shapes (extract local for DTensors)
-            outputs_meta = tuple(
-                a.to_local().to("meta") if isinstance(a, DTensor) else a.to("meta")
-                for a in output_args_tuple
-            )
-            self._configure_outputs_meta(outputs_meta)
-
-            # Handle backward metadata for static specification
-            # If DTensors are present and output_grads is provided, extract backward metadata statically
-            # Otherwise, defer backward metadata inference to runtime
-            if has_static_dtensors:
-                if output_grads is not None:
-                    # Static backward metadata specification
-                    output_grads_tuple = (
-                        (output_grads,)
-                        if isinstance(output_grads, (torch.Tensor, DTensor))
-                        else output_grads
-                    )
-
-                    # Validate length matches forward outputs
-                    if len(output_grads_tuple) != len(output_args_tuple):
-                        raise ValueError(
-                            f"Stage {self.stage_index}: output_grads length ({len(output_grads_tuple)}) "
-                            f"does not match output_args length ({len(output_args_tuple)}). "
-                            "Each forward output should have a corresponding gradient."
-                        )
-
-                    self._outputs_grad_dtensor_meta = tuple(
-                        _DTensorMeta.from_dtensor(a) if isinstance(a, DTensor) else None
-                        for a in output_grads_tuple
-                    )
-
-                    if input_grads is not None:
-                        # Use explicitly provided input_grads
-                        input_grads_tuple = (
-                            (input_grads,)
-                            if isinstance(input_grads, (torch.Tensor, DTensor))
-                            else input_grads
-                        )
-
-                        # Validate length matches forward inputs
-                        if len(input_grads_tuple) != len(input_args_tuple):
-                            raise ValueError(
-                                f"Stage {self.stage_index}: input_grads length ({len(input_grads_tuple)}) "
-                                f"does not match input_args length ({len(input_args_tuple)}). "
-                                "Each forward input should have a corresponding gradient."
-                            )
-
-                        self._inputs_grad_dtensor_meta = tuple(
-                            _DTensorMeta.from_dtensor(a)
-                            if isinstance(a, DTensor)
-                            else None
-                            for a in input_grads_tuple
-                        )
-                    # If input_grads not provided, it will be inferred at runtime
-                # If output_grads not provided with DTensors, backward metadata will be inferred at runtime
-
-        # these are the buffers used in backwards send/recv, they are allocated later
+        # Buffers used in backwards send/recv, allocated later
         self.outputs_grad: list[torch.Tensor] = []
 
+        # Debug logging
+        self._log_init_summary()
+
+    def _setup_static_plain_tensor_mode(
+        self,
+        input_args: tuple[torch.Tensor, ...],
+        output_args: tuple[torch.Tensor, ...],
+    ) -> None:
+        """
+        Setup for Static Plain Tensor mode (no DTensors).
+
+        Extracts tensor metadata for grad shape inference and configures
+        inputs_meta and outputs_meta for buffer allocation.
+        """
+
+        # Extract tensor metadata for grad inference (shape, stride, dtype, requires_grad)
+        self._inputs_tensor_meta = tuple(_TensorMeta.from_tensor(a) for a in input_args)
+        self._outputs_tensor_meta = tuple(
+            _TensorMeta.from_tensor(a) for a in output_args
+        )
+
+        # For buffer allocation, convert to meta tensors
+        self.inputs_meta = tuple(a.to("meta") for a in input_args)
+        outputs_meta = tuple(a.to("meta") for a in output_args)
+        self._configure_outputs_meta(outputs_meta)
+
+        logger.debug(
+            "%s Static plain tensor mode: %d inputs, %d outputs",
+            self.log_prefix,
+            len(input_args),
+            len(output_args),
+        )
+
+    def _setup_static_dtensor_mode(
+        self,
+        input_args: tuple[torch.Tensor, ...],
+        output_args: tuple[torch.Tensor, ...],
+        input_grads: tuple[torch.Tensor | None, ...],
+        output_grads: tuple[torch.Tensor | None, ...],
+    ) -> None:
+        """
+        Setup for Static DTensor mode (DTensors present, all 4 args provided).
+
+        Validates DTensor↔grad correspondence and extracts all metadata statically.
+        """
+
+        # Validate DTensor↔grad correspondence
+        validate_static_dtensor_grad_correspondence(
+            self.stage_index, "input_args", "input_grads", input_args, input_grads
+        )
+        validate_static_dtensor_grad_correspondence(
+            self.stage_index, "output_args", "output_grads", output_args, output_grads
+        )
+
+        # Populate mesh cache from user-provided DTensors
+        self._mesh_cache.update(extract_mesh_cache_entries(input_args))
+        self._mesh_cache.update(extract_mesh_cache_entries(output_args))
+        self._mesh_cache.update(extract_mesh_cache_entries(input_grads))
+        self._mesh_cache.update(extract_mesh_cache_entries(output_grads))
+
+        # Extract forward metadata (both DTensor and plain tensor)
+        self._inputs_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(a)
+            if isinstance(a, DTensor)
+            else _TensorMeta.from_tensor(a)
+            for a in input_args
+        )
+        self._outputs_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(a)
+            if isinstance(a, DTensor)
+            else _TensorMeta.from_tensor(a)
+            for a in output_args
+        )
+
+        # Extract backward metadata (None for tensors that don't require grad)
+        self._inputs_grad_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(g)
+            if isinstance(g, DTensor)
+            else (_TensorMeta.from_tensor(g) if g is not None else None)
+            for g in input_grads
+        )
+        self._outputs_grad_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(g)
+            if isinstance(g, DTensor)
+            else (_TensorMeta.from_tensor(g) if g is not None else None)
+            for g in output_grads
+        )
+
+        # For buffer allocation, use local tensor shapes (extract local for DTensors)
+        self.inputs_meta = tuple(
+            a.to_local().to("meta") if isinstance(a, DTensor) else a.to("meta")
+            for a in input_args
+        )
+        outputs_meta = tuple(
+            a.to_local().to("meta") if isinstance(a, DTensor) else a.to("meta")
+            for a in output_args
+        )
+        self._configure_outputs_meta(outputs_meta)
+
+        # Log get_mesh warning if provided (not needed for static DTensor mode)
+        if self.get_mesh is not None:
+            logger.warning(
+                "%s get_mesh function provided but full static DTensor metadata specified. "
+                "Mesh will be obtained from provided DTensors; get_mesh will be ignored.",
+                self.log_prefix,
+            )
+
+        logger.debug(
+            "%s Static DTensor mode: %d inputs (%d DTensor), %d outputs (%d DTensor)",
+            self.log_prefix,
+            len(input_args),
+            sum(1 for m in self._inputs_tensor_meta if m is not None),
+            len(output_args),
+            sum(1 for m in self._outputs_tensor_meta if m is not None),
+        )
+
+    def _setup_deferred_mode(
+        self,
+        input_args: tuple[torch.Tensor, ...],
+        output_args: tuple[torch.Tensor, ...],
+    ) -> None:
+        """
+        Setup for Deferred mode (DTensors present, but grads not fully provided).
+
+        Extracts forward metadata statically, backward metadata deferred to runtime.
+        """
+        # Populate mesh cache from user-provided DTensors
+        self._mesh_cache.update(extract_mesh_cache_entries(input_args))
+        self._mesh_cache.update(extract_mesh_cache_entries(output_args))
+
+        # Extract forward metadata (both DTensor and plain tensor)
+        self._inputs_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(a)
+            if isinstance(a, DTensor)
+            else _TensorMeta.from_tensor(a)
+            for a in input_args
+        )
+        self._outputs_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(a)
+            if isinstance(a, DTensor)
+            else _TensorMeta.from_tensor(a)
+            for a in output_args
+        )
+
+        # For buffer allocation, use local tensor shapes
+        self.inputs_meta = tuple(
+            a.to_local().to("meta") if isinstance(a, DTensor) else a.to("meta")
+            for a in input_args
+        )
+        outputs_meta = tuple(
+            a.to_local().to("meta") if isinstance(a, DTensor) else a.to("meta")
+            for a in output_args
+        )
+        self._configure_outputs_meta(outputs_meta)
+
+        # Validate get_mesh is provided if needed for DTensor reconstruction
+        if self.get_mesh is None:
+            has_dtensors = has_any_dtensor(input_args) or has_any_dtensor(output_args)
+            if has_dtensors:
+                logger.warning(
+                    "%s DTensors present in deferred mode without get_mesh function. "
+                    "get_mesh is required to reconstruct DTensors received via P2P "
+                    "(inputs from previous stage, output grads from next stage). "
+                    "Provide get_mesh callback or use full static DTensor mode.",
+                    self.log_prefix,
+                )
+
+        logger.debug(
+            "%s Deferred mode: forward metadata extracted, backward deferred to runtime",
+            self.log_prefix,
+        )
+
+    def _log_init_summary(self) -> None:
+        """Log initialization summary."""
         dbg_str = (
-            f"Finished pipeline stage init, {self.stage_index=}, {self.is_first=}, "  # noqa: G004
+            f"Finished pipeline stage init, {self.stage_index=}, {self.is_first=}, "
             f"{self.is_last=}, {self.num_stages=}, "
+            f"inference_mode={self._inference_mode.value}, "
         )
         if self.inputs_meta is not None:
             dbg_str += (
@@ -1908,16 +2028,168 @@ class PipelineStage(_PipelineStageBase):
                 f"output: {[output.shape for output in self.get_outputs_meta()]}"
             )
         else:
-            dbg_str += " running shape-inference at runtime"
+            dbg_str += "running shape-inference at runtime"
 
         logger.debug(dbg_str)
 
+    def _prepare_metadata_infra(
+        self,
+        num_microbatches: int,
+        args: Optional[Union[tuple[Any, ...], _StageOutputMeta]],
+        kwargs: Optional[dict[str, Any]] = None,
+        has_backward: bool = False,
+        loss_fn: Optional[Callable[..., torch.Tensor]] = None,
+        target: Optional[torch.Tensor] = None,
+    ) -> Optional[_StageOutputMeta]:
+        """
+        Unified metadata preparation based on inference mode.
+
+        This method handles all metadata inference modes:
+        - STATIC_PLAIN_TENSOR: Use static metadata, infer grad shapes from tensors
+        - STATIC_DTENSOR: Use pre-extracted static metadata (no inference)
+        - DEFERRED: Use static forward metadata; if has_backward, run dynamic backward
+        - DYNAMIC: Run full dynamic inference
+
+        Args:
+            num_microbatches: Number of microbatches
+            args: Input arguments for the stage
+            kwargs: Keyword arguments for the stage
+            has_backward: Whether backward pass will be performed
+            loss_fn: Loss function (required for last stage backward)
+            target: Target tensor for loss computation
+
+        Returns:
+            _StageOutputMeta for same-rank stage passing, or None
+        """
+        fwd_meta_output: _StageOutputMeta | None = None
+
+        if self._inference_mode == InferenceMode.STATIC_PLAIN_TENSOR:
+            # Use static metadata directly; no dynamic inference needed
+            # For plain tensor mode, grad shapes = output shapes (handled in recv buffer creation)
+            logger.debug(
+                "%s Using static plain tensor metadata (no dynamic inference)",
+                self.log_prefix,
+            )
+
+        elif self._inference_mode == InferenceMode.STATIC_DTENSOR:
+            # Full static DTensor mode: all metadata already extracted at construction
+            # No dynamic inference needed
+            logger.debug(
+                "%s Using full static DTensor metadata (no dynamic inference)",
+                self.log_prefix,
+            )
+
+        elif self._inference_mode == InferenceMode.DEFERRED:
+            # Deferred mode: forward metadata is static, backward may need inference
+            if has_backward:
+                # Need dynamic fwd+bwd to build autograd graph and infer grad metadata
+                logger.debug(
+                    "%s Deferred mode with backward: running dynamic fwd+bwd inference",
+                    self.log_prefix,
+                )
+
+                # Store static forward metadata for validation
+                static_inputs_tensor_meta = self._inputs_tensor_meta
+                static_outputs_tensor_meta = self._outputs_tensor_meta
+
+                # Run dynamic forward inference
+                fwd_meta_output = self._metadata_inference(args, kwargs, has_backward)
+
+                # Validate dynamic forward against static metadata
+                self._validate_forward_against_static(
+                    static_inputs_tensor_meta,
+                    static_outputs_tensor_meta,
+                )
+            else:
+                # No backward needed: use static forward metadata
+                logger.debug(
+                    "%s Deferred mode without backward: using static forward metadata",
+                    self.log_prefix,
+                )
+
+        else:
+            # DYNAMIC mode: full runtime inference
+            if has_backward:
+                # Run dynamic forward with grad enabled
+                with torch.enable_grad():
+                    fwd_meta_output = self._metadata_inference(
+                        args, kwargs, has_backward
+                    )
+            else:
+                # Forward only - run without grad
+                with torch.no_grad():
+                    fwd_meta_output = self._metadata_inference(
+                        args, kwargs, has_backward
+                    )
+
+        return fwd_meta_output
+
+    def _validate_forward_against_static(
+        self,
+        static_inputs_meta: tuple[TensorMeta | None, ...] | None,
+        static_outputs_meta: tuple[TensorMeta | None, ...] | None,
+    ) -> None:
+        """
+        Validate dynamically inferred forward metadata against static metadata.
+
+        For DEFERRED mode with has_backward=True, we run dynamic inference to build
+        the autograd graph. This method validates that the dynamic results match
+        the user's static forward metadata. If mismatch, warn and use dynamic results.
+
+        Args:
+            static_inputs_meta: Static input tensor metadata (or None)
+            static_outputs_meta: Static output tensor metadata (or None)
+        """
+        # Validate inputs
+        if static_inputs_meta is not None and self._inputs_tensor_meta is not None:
+            if len(static_inputs_meta) != len(self._inputs_tensor_meta):
+                warnings.warn(
+                    f"Stage {self.stage_index}: Static input metadata length "
+                    f"({len(static_inputs_meta)}) does not match dynamic length "
+                    f"({len(self._inputs_tensor_meta)}). Using dynamic metadata.",
+                    UserWarning,
+                )
+            else:
+                for i, (static, dynamic) in enumerate(
+                    zip(static_inputs_meta, self._inputs_tensor_meta, strict=True)
+                ):
+                    if static is not None and dynamic is not None:
+                        if not compare_tensor_metadata(
+                            f"Stage {self.stage_index} input[{i}]",
+                            static,
+                            dynamic,
+                        ):
+                            # Mismatch - dynamic metadata will be used (warning already issued)
+                            pass
+
+        # Validate outputs
+        if static_outputs_meta is not None and self._outputs_tensor_meta is not None:
+            if len(static_outputs_meta) != len(self._outputs_tensor_meta):
+                warnings.warn(
+                    f"Stage {self.stage_index}: Static output metadata length "
+                    f"({len(static_outputs_meta)}) does not match dynamic length "
+                    f"({len(self._outputs_tensor_meta)}). Using dynamic metadata.",
+                    UserWarning,
+                )
+            else:
+                for i, (static, dynamic) in enumerate(
+                    zip(static_outputs_meta, self._outputs_tensor_meta, strict=True)
+                ):
+                    if static is not None and dynamic is not None:
+                        if not compare_tensor_metadata(
+                            f"Stage {self.stage_index} output[{i}]",
+                            static,
+                            dynamic,
+                        ):
+                            # Mismatch - dynamic metadata will be used (warning already issued)
+                            pass
+
     def _metadata_inference(
         self,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any] | None = None,
+        args: Optional[Union[tuple[Any, ...], _StageOutputMeta]],
+        kwargs: Optional[dict[str, Any]] = None,
         has_backward: bool = False,
-    ):
+    ) -> Optional[_StageOutputMeta]:
         """
         Perform runtime inference of input/output metadata (Phase 1: Forward).
 
@@ -1928,7 +2200,7 @@ class PipelineStage(_PipelineStageBase):
         Handles both plain tensors and DTensors.
 
         Args:
-            args: Input arguments for the stage
+            args: Input arguments for the stage (can be tuple, _StageOutputMeta, or None)
             kwargs: Keyword arguments for the stage
             has_backward: Whether backward metadata inference will be needed.
                          If True, inputs are created with requires_grad=True.
@@ -1954,14 +2226,17 @@ class PipelineStage(_PipelineStageBase):
             # Check if args is a _StageOutputMeta (from same-rank stage passing)
             if isinstance(args, _StageOutputMeta):
                 # Extract tensor and DTensor metadata from _StageOutputMeta
-                self._inputs_dtensor_meta = args.dtensor_metas
-                args = args.tensors_meta
+                self._inputs_tensor_meta = args.metadata
+                args = args.meta_tensors
             elif self.is_first:
                 # First stage: args are real tensors/DTensors from user
-                # Extract DTensor metadata from inputs if present
-                self._inputs_dtensor_meta = tuple(
-                    _DTensorMeta.from_dtensor(a) if isinstance(a, DTensor) else None
+                # Extract tensor metadata from inputs (DTensor or plain tensor)
+                self._inputs_tensor_meta = tuple(
+                    _DTensorMeta.from_dtensor(a)
+                    if isinstance(a, DTensor)
+                    else _TensorMeta.from_tensor(a)
                     for a in args
+                    if isinstance(a, (torch.Tensor, DTensor))
                 )
 
                 # Convert to meta tensors (extract local for DTensors)
@@ -1971,10 +2246,18 @@ class PipelineStage(_PipelineStageBase):
                     if isinstance(a, (torch.Tensor, DTensor))
                 )
             else:
-                # Same-rank non-first stage with plain tuple: no DTensor metadata
-                self._inputs_dtensor_meta = None
+                # Same-rank non-first stage with plain tuple (legacy path):
+                # Can't reliably extract DTensor metadata from passed tensors
+                # since they may have been converted to local/meta tensors
+                self._inputs_tensor_meta = None
         else:
-            if len(args) != 0:
+            # At this point, args should be an empty tuple (not _StageOutputMeta)
+            # because _StageOutputMeta is only passed between same-rank stages
+            if isinstance(args, _StageOutputMeta):
+                num_args = len(args.meta_tensors)
+            else:
+                num_args = len(args)
+            if num_args != 0:
                 raise AssertionError(
                     "Can't supply input args for metadata inference on non-first stage"
                 )
@@ -1996,18 +2279,18 @@ class PipelineStage(_PipelineStageBase):
             )
             recv_obj = objects[0]
             if isinstance(recv_obj, tuple):
-                # Legacy path: plain tensor metadata
+                # Legacy path: plain tuple of meta tensors
+                # Can't reliably extract DTensor metadata from received tensors
+                # since DTensors are converted to local tensors before P2P send
                 args = recv_obj
-                self._inputs_dtensor_meta = None
-            elif hasattr(recv_obj, "tensors_meta") and hasattr(
-                recv_obj, "dtensor_metas"
-            ):
+                self._inputs_tensor_meta = None
+            elif hasattr(recv_obj, "meta_tensors") and hasattr(recv_obj, "metadata"):
                 # New path: _StageOutputMeta with both tensor and DTensor metadata
                 # Use cast since hasattr checks confirmed the type
 
                 recv_meta = cast(_StageOutputMeta, recv_obj)
-                args = recv_meta.tensors_meta
-                self._inputs_dtensor_meta = recv_meta.dtensor_metas
+                args = recv_meta.meta_tensors
+                self._inputs_tensor_meta = recv_meta.metadata
             else:
                 raise AssertionError(
                     f"Expected tuple or _StageOutputMeta, got {type(recv_obj)}"
@@ -2018,14 +2301,25 @@ class PipelineStage(_PipelineStageBase):
 
         # Create meta tensors for forward pass (needed for grad computation)
         # Use meta device to avoid allocating actual GPU memory during inference
-        # For backward metadata inference, we need requires_grad=True on inputs
-        # to enable autograd.grad computation. For forward-only, preserve original.
+        # The requires_grad status comes from:
+        # - First stage: user-provided input tensor's requires_grad
+        # - Non-first stage: _inputs_tensor_meta received from previous stage
         fwd_inputs = []
-        for x in args:
+        for idx, x in enumerate(args):
             if isinstance(x, torch.Tensor):
-                # For backward metadata inference, inputs need requires_grad=True
-                # Otherwise, preserve the original requires_grad status
-                needs_grad = has_backward or x.requires_grad
+                # Get requires_grad from tensor metadata if available, else from tensor itself
+                input_meta = (
+                    self._inputs_tensor_meta[idx]
+                    if (
+                        self._inputs_tensor_meta is not None
+                        and idx < len(self._inputs_tensor_meta)
+                    )
+                    else None
+                )
+                if input_meta is not None:
+                    needs_grad = input_meta.requires_grad
+                else:
+                    needs_grad = x.requires_grad
                 inp = torch.empty_like(x, device="meta", requires_grad=needs_grad)
                 fwd_inputs.append(inp)
             else:
@@ -2043,14 +2337,18 @@ class PipelineStage(_PipelineStageBase):
         elif isinstance(outputs, list):
             outputs = tuple(outputs)
 
-        # Extract per-output DTensor metadata
-        self._outputs_dtensor_meta = tuple(
-            _DTensorMeta.from_dtensor(o) if isinstance(o, DTensor) else None
+        # Extract per-output tensor metadata (DTensor or plain tensor)
+        self._outputs_tensor_meta = tuple(
+            _DTensorMeta.from_dtensor(o)
+            if isinstance(o, DTensor)
+            else _TensorMeta.from_tensor(o)
             for o in outputs
         )
 
         # Track if ANY output is a DTensor
-        has_any_dtensor = any(m is not None for m in self._outputs_dtensor_meta)
+        has_any_dtensor = any(
+            isinstance(m, _DTensorMeta) for m in self._outputs_tensor_meta
+        )
 
         # For communication, extract local tensors from DTensors
         outputs_meta = tuple(
@@ -2085,8 +2383,8 @@ class PipelineStage(_PipelineStageBase):
             )
             # Return _StageOutputMeta so next stage receives DTensor metadata
             fwd_meta_result = _StageOutputMeta(
-                tensors_meta=outputs_meta,
-                dtensor_metas=self._outputs_dtensor_meta,
+                meta_tensors=outputs_meta,
+                metadata=self._outputs_tensor_meta,
             )
         else:
             # Case (1): send shapes via send operation, and ensure not to return it to the caller
@@ -2097,8 +2395,8 @@ class PipelineStage(_PipelineStageBase):
             )
             # Send both tensor metadata and DTensor metadata
             send_obj = _StageOutputMeta(
-                tensors_meta=outputs_meta,
-                dtensor_metas=self._outputs_dtensor_meta,
+                meta_tensors=outputs_meta,
+                metadata=self._outputs_tensor_meta,
             )
             dist.send_object_list(
                 [send_obj],
@@ -2111,8 +2409,8 @@ class PipelineStage(_PipelineStageBase):
                 use_batch=True,
             )
             fwd_meta_result = _StageOutputMeta(
-                tensors_meta=tuple(),
-                dtensor_metas=tuple(),
+                meta_tensors=tuple(),
+                metadata=tuple(),
             )
 
         # Store outputs and inputs for backward metadata inference
@@ -2120,7 +2418,7 @@ class PipelineStage(_PipelineStageBase):
         self._fwd_inputs_for_bwd_meta = fwd_inputs
 
         # Clear transient output DTensor metadata - now sent/returned in _StageOutputMeta
-        self._outputs_dtensor_meta = None
+        self._outputs_tensor_meta = None
 
         return fwd_meta_result
 
@@ -2133,24 +2431,27 @@ class PipelineStage(_PipelineStageBase):
         """
         Perform backward metadata inference (Phase 2: Backward).
 
-        This is Phase 2 of the two-phase metadata inference:
+        This is Phase 2 of the two-phase metadata inference for DEFERRED mode:
         - Phase 1 (forward): Stages 0 → N transmit forward activation metadata
         - Phase 2 (backward): Stages N → 0 transmit gradient metadata
+
+        This function is ONLY called in DEFERRED mode, meaning:
+        - Forward metadata (input_args, output_args) was provided with DTensors
+        - Gradient metadata (input_grads, output_grads) was NOT provided
+        - We need to infer gradient metadata by running backward
 
         The last stage runs backward using loss_fn and target, then propagates
         gradient metadata to previous stages. Each stage uses torch.autograd.grad
         to compute gradient placements.
 
         Args:
-            loss_fn: Loss function (required for last stage)
-            target: Target tensor for loss computation (required for last stage)
+            loss_fn: Loss function (required for last stage only)
+            target: Target tensor for loss computation (required for last stage only)
             received_grad_meta: Gradient metadata received from next stage (for non-last stages)
 
         Returns:
             _StageGradMeta to be sent to previous stage, or None for first stage
         """
-        from ._utils import _StageGradMeta
-
         outputs = getattr(self, "_fwd_outputs_for_bwd_meta", None)
         fwd_inputs = getattr(self, "_fwd_inputs_for_bwd_meta", None)
 
@@ -2159,84 +2460,53 @@ class PipelineStage(_PipelineStageBase):
                 "Backward metadata inference requires forward metadata inference to be run first"
             )
 
-        # Initialize loss to None (will be set if we're the last stage)
-        loss: torch.Tensor | None = None
+        # Get tensor inputs that require gradients
+        tensor_inputs = [
+            inp
+            for inp in fwd_inputs
+            if isinstance(inp, (torch.Tensor, DTensor)) and inp.requires_grad
+        ]
 
-        # For last stage: compute loss and run backward
+        # For last stage: compute loss and infer input grad metadata directly
+        # No need for output grad metadata since last stage doesn't receive from anyone
         if self.is_last:
-            if loss_fn is None:
+            if loss_fn is None or target is None:
                 raise RuntimeError(
-                    f"Stage {self.stage_index}: loss_fn is required for backward metadata inference on last stage"
-                )
-            if target is None:
-                raise RuntimeError(
-                    f"Stage {self.stage_index}: target is required for backward metadata inference on last stage. "
-                    "Provide a target tensor (can be a meta tensor with correct shape/dtype) to enable "
+                    f"Stage {self.stage_index}: Both loss_fn and target are required for "
+                    "backward metadata inference on last stage. Provide a target tensor "
+                    "(can be a meta tensor with correct shape/dtype) to enable "
                     "accurate gradient placement inference."
                 )
 
             # Compute loss
             loss = loss_fn(outputs[0] if len(outputs) == 1 else outputs, target)
 
-            # Compute gradients w.r.t. outputs using autograd.grad
-            output_grads = torch.autograd.grad(
-                outputs=loss,
-                inputs=outputs,
-                allow_unused=True,
-                retain_graph=True,
-            )
+            # Last stage doesn't receive gradients from anyone, so output grad meta is not needed
+            # for reconstruction. We set it to None.
+            self._outputs_grad_tensor_meta = None
 
-            # Extract output gradient DTensor metadata (inferred)
-            # Note: We preserve None entries to maintain alignment with static metadata
-            inferred_output_grad_meta = tuple(
-                _DTensorMeta.from_dtensor(g) if isinstance(g, DTensor) else None
-                for g in output_grads
-            )
-
-            # Compare static vs inferred metadata and error on mismatch
-            if self._outputs_grad_dtensor_meta is not None:
-                # User provided static output_grads - validate against inferred
-                if len(self._outputs_grad_dtensor_meta) != len(
-                    inferred_output_grad_meta
-                ):
-                    raise PipeliningDTensorError(
-                        f"Stage {self.stage_index}: Static output_grads metadata length "
-                        f"({len(self._outputs_grad_dtensor_meta)}) does not match "
-                        f"inferred length ({len(inferred_output_grad_meta)})"
-                    )
-                for i, (static, inferred) in enumerate(
-                    zip(
-                        self._outputs_grad_dtensor_meta,
-                        inferred_output_grad_meta,
-                        strict=True,
-                    )
-                ):
-                    if static is not None and inferred is not None:
-                        if static.placements != inferred.placements:
-                            raise PipeliningDTensorError(
-                                f"Stage {self.stage_index}: Static output_grads metadata at position {i} "
-                                f"has placement mismatch. Static: {static.placements}, "
-                                f"Inferred: {inferred.placements}. "
-                                "Ensure your static output_grads match the actual gradient placements."
-                            )
-                        if static.global_shape != inferred.global_shape:
-                            raise PipeliningDTensorError(
-                                f"Stage {self.stage_index}: Static output_grads metadata at position {i} "
-                                f"has shape mismatch. Static: {static.global_shape}, "
-                                f"Inferred: {inferred.global_shape}."
-                            )
-                # Static metadata validated, keep using it
+            # Compute input gradients directly (single autograd.grad call, no retain_graph needed)
+            if tensor_inputs:
+                input_grads = torch.autograd.grad(
+                    outputs=loss,
+                    inputs=tensor_inputs,
+                    allow_unused=True,
+                )
+                self._inputs_grad_tensor_meta = tuple(
+                    extract_tensor_meta(g) if isinstance(g, torch.Tensor) else None
+                    for g in input_grads
+                )
             else:
-                # No static metadata - use inferred
-                self._outputs_grad_dtensor_meta = inferred_output_grad_meta
+                self._inputs_grad_tensor_meta = tuple()
+
         else:
             # Non-last stage: receive grad metadata from next stage
             if self.stage_index_to_group_rank[self.stage_index + 1] == self.group_rank:
                 # Same-rank: grad metadata passed via argument
                 if received_grad_meta is not None:
-                    self._outputs_grad_dtensor_meta = (
-                        received_grad_meta.input_grad_metas
-                    )
+                    self._outputs_grad_tensor_meta = received_grad_meta.input_grad_metas
+                else:
+                    self._outputs_grad_tensor_meta = None
             else:
                 # Different rank: receive via P2P
                 objects = [None]
@@ -2258,31 +2528,14 @@ class PipelineStage(_PipelineStageBase):
                 recv_grad_meta = objects[0]
                 if isinstance(recv_grad_meta, _StageGradMeta):
                     # The input grads of next stage = output grads of this stage
-                    self._outputs_grad_dtensor_meta = recv_grad_meta.input_grad_metas
+                    self._outputs_grad_tensor_meta = recv_grad_meta.input_grad_metas
                 else:
-                    self._outputs_grad_dtensor_meta = None
+                    self._outputs_grad_tensor_meta = None
 
-        # Compute input gradients using autograd.grad
-        # We need to compute grad w.r.t. inputs to know what to send to previous stage
-        tensor_inputs = [
-            inp
-            for inp in fwd_inputs
-            if isinstance(inp, (torch.Tensor, DTensor)) and inp.requires_grad
-        ]
-
-        if tensor_inputs and outputs:
-            # Create a scalar from outputs for backward
-            if self.is_last and loss is not None:
-                # Use loss for backward
-                input_grads = torch.autograd.grad(
-                    outputs=loss,
-                    inputs=tensor_inputs,
-                    allow_unused=True,
-                )
-            else:
-                # For non-last stages, we don't have loss but need to compute input gradients
-                # Use dummy grad_outputs (ones_like) to trigger backward computation
-                # This preserves DTensor placements accurately (unlike .sum() which adds a reduce)
+            # Compute input gradients for non-last stages
+            # Use dummy grad_outputs (ones_like) to trigger backward computation
+            # This preserves DTensor placements accurately
+            if tensor_inputs and outputs:
                 output_tensors: list[torch.Tensor] = [
                     o for o in outputs if isinstance(o, (torch.Tensor, DTensor))
                 ]
@@ -2294,60 +2547,22 @@ class PipelineStage(_PipelineStageBase):
                         grad_outputs=grad_outputs,
                         allow_unused=True,
                     )
+                    self._inputs_grad_tensor_meta = tuple(
+                        extract_tensor_meta(g) if isinstance(g, torch.Tensor) else None
+                        for g in input_grads
+                    )
                 else:
-                    input_grads = tuple()
-
-            # Extract input gradient DTensor metadata (inferred)
-            # Note: We preserve None entries to maintain alignment with static metadata
-            inferred_input_grad_meta = tuple(
-                _DTensorMeta.from_dtensor(g) if isinstance(g, DTensor) else None
-                for g in input_grads
-            )
-
-            # Compare static vs inferred metadata and error on mismatch
-            if self._inputs_grad_dtensor_meta is not None:
-                # User provided static input_grads - validate against inferred
-                if len(self._inputs_grad_dtensor_meta) != len(inferred_input_grad_meta):
-                    raise PipeliningDTensorError(
-                        f"Stage {self.stage_index}: Static input_grads metadata length "
-                        f"({len(self._inputs_grad_dtensor_meta)}) does not match "
-                        f"inferred length ({len(inferred_input_grad_meta)})"
-                    )
-                for i, (static, inferred) in enumerate(
-                    zip(
-                        self._inputs_grad_dtensor_meta,
-                        inferred_input_grad_meta,
-                        strict=True,
-                    )
-                ):
-                    if static is not None and inferred is not None:
-                        if static.placements != inferred.placements:
-                            raise PipeliningDTensorError(
-                                f"Stage {self.stage_index}: Static input_grads metadata at position {i} "
-                                f"has placement mismatch. Static: {static.placements}, "
-                                f"Inferred: {inferred.placements}. "
-                                "Ensure your static input_grads match the actual gradient placements."
-                            )
-                        if static.global_shape != inferred.global_shape:
-                            raise PipeliningDTensorError(
-                                f"Stage {self.stage_index}: Static input_grads metadata at position {i} "
-                                f"has shape mismatch. Static: {static.global_shape}, "
-                                f"Inferred: {inferred.global_shape}."
-                            )
-                # Static metadata validated, keep using it
+                    self._inputs_grad_tensor_meta = tuple()
             else:
-                # No static metadata - use inferred
-                self._inputs_grad_dtensor_meta = inferred_input_grad_meta
-        else:
-            self._inputs_grad_dtensor_meta = tuple()
+                self._inputs_grad_tensor_meta = tuple()
 
         # Create grad meta to send to previous stage
         grad_meta = _StageGradMeta(
-            input_grad_metas=self._inputs_grad_dtensor_meta,
-            output_grad_metas=self._outputs_grad_dtensor_meta or tuple(),
+            input_grad_metas=self._inputs_grad_tensor_meta,
+            output_grad_metas=self._outputs_grad_tensor_meta or tuple(),
         )
 
-        # Note: We do NOT clear _inputs_grad_dtensor_meta here because it's needed
+        # Note: We do NOT clear _inputs_grad_tensor_meta here because it's needed
         # for _validate_bwd_output during runtime backward validation.
         # The metadata is also captured in grad_meta for sending to previous stage.
 
@@ -2405,6 +2620,11 @@ class PipelineStage(_PipelineStageBase):
         schedules (V-schedules) where backward metadata needs to propagate
         in reverse order.
 
+        For different inference modes:
+        - STATIC_PLAIN_TENSOR: No DTensor grad metadata, use tensor shapes
+        - STATIC_DTENSOR: Use pre-extracted static metadata, validate against received
+        - DEFERRED/DYNAMIC: Run backward metadata inference
+
         Args:
             num_microbatches: Number of microbatches
             loss_fn: Loss function for last stage
@@ -2416,59 +2636,91 @@ class PipelineStage(_PipelineStageBase):
             _StageGradMeta to be passed to the previous stage if same-rank,
             None otherwise (P2P send handles cross-rank communication)
         """
-        # Only run backward metadata inference if not already set statically
-        has_static_bwd_meta = (
-            self._outputs_grad_dtensor_meta is not None
-            and self._inputs_grad_dtensor_meta is not None
+        grad_meta_result: _StageGradMeta | None = None
+
+        # Determine if we have static backward metadata based on inference mode
+        has_static_bwd_meta = self._inference_mode in (
+            InferenceMode.STATIC_PLAIN_TENSOR,
+            InferenceMode.STATIC_DTENSOR,
         )
 
-        grad_meta_result: _StageGradMeta | None = None
         if not has_static_bwd_meta:
+            # DEFERRED or DYNAMIC mode: run backward metadata inference
             grad_meta_result = self._backward_metadata_inference(
                 loss_fn=loss_fn,
                 target=target,
                 received_grad_meta=received_grad_meta,
             )
-        elif received_grad_meta is not None:
-            # If we have static metadata but receive grad meta, validate consistency
+        elif (
+            received_grad_meta is not None
+            and self._inference_mode == InferenceMode.STATIC_DTENSOR
+        ):
+            # STATIC_DTENSOR mode: validate received metadata against static
             # The received input_grad_metas from next stage should match our static output_grad_metas
             # (next stage's input grads = this stage's output grads)
-            if received_grad_meta.input_grad_metas and self._outputs_grad_dtensor_meta:
+            if received_grad_meta.input_grad_metas and self._outputs_grad_tensor_meta:
                 if len(received_grad_meta.input_grad_metas) != len(
-                    self._outputs_grad_dtensor_meta
+                    self._outputs_grad_tensor_meta
                 ):
                     raise PipeliningDTensorError(
                         f"Stage {self.stage_index}: Received grad metadata length "
                         f"({len(received_grad_meta.input_grad_metas)}) does not match "
-                        f"static output_grads metadata length ({len(self._outputs_grad_dtensor_meta)})"
+                        f"static output_grads metadata length ({len(self._outputs_grad_tensor_meta)})"
                     )
                 for i, (received, static) in enumerate(
                     zip(
                         received_grad_meta.input_grad_metas,
-                        self._outputs_grad_dtensor_meta,
+                        self._outputs_grad_tensor_meta,
                         strict=True,
                     )
                 ):
                     if received is not None and static is not None:
-                        if received.placements != static.placements:
+                        # Only compare DTensor-specific attributes if both are _DTensorMeta
+                        if isinstance(received, _DTensorMeta) and isinstance(
+                            static, _DTensorMeta
+                        ):
+                            if received.placements != static.placements:
+                                raise PipeliningDTensorError(
+                                    f"Stage {self.stage_index}: Received grad metadata at position {i} "
+                                    f"has placement mismatch with static output_grads. "
+                                    f"Received: {received.placements}, Static: {static.placements}. "
+                                    "Ensure your static output_grads match the actual gradient placements "
+                                    "from the next stage."
+                                )
+                            if received.global_shape != static.global_shape:
+                                raise PipeliningDTensorError(
+                                    f"Stage {self.stage_index}: Received grad metadata at position {i} "
+                                    f"has shape mismatch with static output_grads. "
+                                    f"Received: {received.global_shape}, Static: {static.global_shape}."
+                                )
+                        elif isinstance(received, _TensorMeta) and isinstance(
+                            static, _TensorMeta
+                        ):
+                            # Compare plain tensor metadata
+                            if received.shape != static.shape:
+                                raise PipeliningShapeError(
+                                    f"Stage {self.stage_index}: Received grad metadata at position {i} "
+                                    f"has shape mismatch with static output_grads. "
+                                    f"Received: {received.shape}, Static: {static.shape}."
+                                )
+                        elif type(received) is not type(static):
+                            # Type mismatch - one is DTensor meta, other is plain
                             raise PipeliningDTensorError(
                                 f"Stage {self.stage_index}: Received grad metadata at position {i} "
-                                f"has placement mismatch with static output_grads. "
-                                f"Received: {received.placements}, Static: {static.placements}. "
-                                "Ensure your static output_grads match the actual gradient placements "
-                                "from the next stage."
-                            )
-                        if received.global_shape != static.global_shape:
-                            raise PipeliningDTensorError(
-                                f"Stage {self.stage_index}: Received grad metadata at position {i} "
-                                f"has shape mismatch with static output_grads. "
-                                f"Received: {received.global_shape}, Static: {static.global_shape}."
+                                f"has type mismatch with static output_grads. "
+                                f"Received: {type(received).__name__}, Static: {type(static).__name__}."
                             )
 
             # For same-rank V-schedules, propagate our input grad meta to prev stage
             grad_meta_result = _StageGradMeta(
-                input_grad_metas=self._inputs_grad_dtensor_meta or (),
-                output_grad_metas=self._outputs_grad_dtensor_meta or (),
+                input_grad_metas=self._inputs_grad_tensor_meta or (),
+                output_grad_metas=self._outputs_grad_tensor_meta or (),
+            )
+        elif self._inference_mode == InferenceMode.STATIC_PLAIN_TENSOR:
+            # STATIC_PLAIN_TENSOR mode: no DTensor metadata, just pass empty grad meta
+            grad_meta_result = _StageGradMeta(
+                input_grad_metas=(),
+                output_grad_metas=(),
             )
 
         # Create gradient receive info
@@ -2479,15 +2731,19 @@ class PipelineStage(_PipelineStageBase):
     def _prepare_infra(
         self,
         num_microbatches: int,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any] | None = None,
+        args: Optional[Union[tuple[Any, ...], _StageOutputMeta]],
+        kwargs: Optional[dict[str, Any]] = None,
         has_backward: bool = False,
-        loss_fn: Callable[..., torch.Tensor] | None = None,
-        target: torch.Tensor | None = None,
+        loss_fn: Optional[Callable[..., torch.Tensor]] = None,
+        target: Optional[torch.Tensor] = None,
         skip_backward_phase: bool = False,
-    ) -> "_StageOutputMeta | None":
+    ) -> Optional[_StageOutputMeta]:
         """
         Prepare the stage infrastructure for forward and backward passes.
+
+        This method handles all metadata inference modes (STATIC_PLAIN_TENSOR,
+        STATIC_DTENSOR, DEFERRED, DYNAMIC) through the unified _prepare_metadata_infra
+        method.
 
         Args:
             num_microbatches: Number of microbatches to prepare for
@@ -2500,18 +2756,46 @@ class PipelineStage(_PipelineStageBase):
                 infra preparation. This is used for multi-stage schedules where backward
                 metadata needs to be propagated in reverse order separately.
         """
-        # TODO move self.device to an argument from step API (from its input tensors)?
         if num_microbatches is None:
-            raise AssertionError("TODO fix num_microbatches")
+            raise AssertionError("num_microbatches must be provided")
 
+        # Use unified metadata preparation based on inference mode
         fwd_meta_output: _StageOutputMeta | None = None
-        if self.inputs_meta is None:
-            fwd_meta_output = self._metadata_inference(args, kwargs, has_backward)
+
+        # Only run metadata inference if not already set (for DYNAMIC/DEFERRED modes)
+        if self.inputs_meta is None or self._inference_mode == InferenceMode.DYNAMIC:
+            fwd_meta_output = self._prepare_metadata_infra(
+                num_microbatches=num_microbatches,
+                args=args,
+                kwargs=kwargs,
+                has_backward=has_backward,
+                loss_fn=loss_fn,
+                target=target,
+            )
+        elif self._inference_mode == InferenceMode.DEFERRED and has_backward:
+            # For DEFERRED mode with backward, we need dynamic fwd+bwd inference
+            fwd_meta_output = self._prepare_metadata_infra(
+                num_microbatches=num_microbatches,
+                args=args,
+                kwargs=kwargs,
+                has_backward=has_backward,
+                loss_fn=loss_fn,
+                target=target,
+            )
+        else:
+            # For STATIC modes, metadata is already set - just log
+            logger.debug(
+                "%s Using static metadata (mode: %s)",
+                self.log_prefix,
+                self._inference_mode.value,
+            )
 
         if self.inputs_meta is None:
-            raise AssertionError("Expected inputs_meta to be set after shape inference")
+            raise AssertionError(
+                "Expected inputs_meta to be set after metadata preparation"
+            )
+
         # Receive info during forward
-        # TODO: create args_recv_info lazily? (same needed for PipelineStage)
         for chunk_id in range(num_microbatches):
             if not self.is_first:
                 # We assume that we always receive from stage - 1
@@ -2520,18 +2804,38 @@ class PipelineStage(_PipelineStageBase):
                         f"recv_for_{self.stage_index}_from_{self.stage_index - 1}",
                         self.stage_index - 1,
                         _make_tensor_from_meta(inp, self.device),
-                        dtensor_meta=(
-                            self._inputs_dtensor_meta[idx]
-                            if self._inputs_dtensor_meta is not None
+                        tensor_meta=(
+                            self._inputs_tensor_meta[idx]
+                            if self._inputs_tensor_meta is not None
                             else None
                         ),
                     )
                     for idx, inp in enumerate(self.inputs_meta)
                 )
-                # In case there is backward pass, set requires_grad for receive buffers
+                # Set requires_grad for receive buffers based on tensor metadata
+                # Only set requires_grad=True if backward pass is needed AND the
+                # tensor actually requires gradients (from metadata or meta tensor)
                 if has_backward:
-                    for r in recv_infos:
-                        r.buffer.requires_grad_(True)
+                    for idx, r in enumerate(recv_infos):
+                        input_meta = (
+                            self._inputs_tensor_meta[idx]
+                            if (
+                                self._inputs_tensor_meta is not None
+                                and idx < len(self._inputs_tensor_meta)
+                            )
+                            else None
+                        )
+                        if input_meta is not None:
+                            # Use requires_grad from tensor metadata
+                            r.buffer.requires_grad_(input_meta.requires_grad)
+                        elif self.inputs_meta is not None and idx < len(
+                            self.inputs_meta
+                        ):
+                            # Fallback: use requires_grad from meta tensor
+                            r.buffer.requires_grad_(self.inputs_meta[idx].requires_grad)
+                        else:
+                            # Last resort fallback: assume True for backward
+                            r.buffer.requires_grad_(True)
 
                 self.args_recv_info[chunk_id] = recv_infos
             else:
@@ -2539,8 +2843,11 @@ class PipelineStage(_PipelineStageBase):
                     _RootArgPlaceholder(i) for i in self.inputs_meta
                 )
 
-        # Clear transient input DTensor metadata - now attached to _RecvInfo
-        self._inputs_dtensor_meta = None
+        # Note: Do NOT clear _inputs_tensor_meta here for static modes
+        # as it may still be needed. For dynamic mode, it was populated
+        # during inference and is now attached to _RecvInfo objects.
+        if self._inference_mode == InferenceMode.DYNAMIC:
+            self._inputs_tensor_meta = None
 
         # Send info during forward for each activation
         # only need the rank that is being sent to
@@ -2555,18 +2862,23 @@ class PipelineStage(_PipelineStageBase):
 
         # Prepare backward infrastructure if needed
         if has_backward and not skip_backward_phase:
-            # Only run backward metadata inference if not already set statically
-            # Check if both input and output grad metadata are already set
-            has_static_bwd_meta = (
-                self._outputs_grad_dtensor_meta is not None
-                and self._inputs_grad_dtensor_meta is not None
+            # Determine if we need dynamic backward inference based on mode
+            needs_dynamic_bwd = self._inference_mode in (
+                InferenceMode.DYNAMIC,
+                InferenceMode.DEFERRED,
             )
-            if not has_static_bwd_meta:
-                # Run backward metadata inference for DTensor gradient metadata
-                self._backward_metadata_inference(
-                    loss_fn=loss_fn,
-                    target=target,
-                )
+
+            # For STATIC modes, backward metadata is already set
+            if needs_dynamic_bwd:
+                # Backward metadata inference was already done in _prepare_metadata_infra
+                # for DEFERRED mode, or will be done here for DYNAMIC mode
+                if self._inference_mode == InferenceMode.DYNAMIC:
+                    # Dynamic mode backward inference
+                    self._backward_metadata_inference(
+                        loss_fn=loss_fn,
+                        target=target,
+                    )
+
             # Create gradient receive info
             self._prepare_backward_infra(num_microbatches)
 
@@ -2585,9 +2897,9 @@ class PipelineStage(_PipelineStageBase):
                     f"recv_grad_for_{self.stage_index}_from_{dst_list[0]}",
                     dst_list[0],
                     _make_tensor_from_meta(self.get_outputs_meta()[idx], self.device),
-                    dtensor_meta=(
-                        self._outputs_grad_dtensor_meta[idx]
-                        if self._outputs_grad_dtensor_meta is not None
+                    tensor_meta=(
+                        self._outputs_grad_tensor_meta[idx]
+                        if self._outputs_grad_tensor_meta is not None
                         else None
                     ),
                 )

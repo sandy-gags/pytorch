@@ -32,12 +32,12 @@ from torch.distributed.pipelining.schedules import (
     ScheduleZBVZeroBubble,
 )
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard
-from torch.distributed.tensor.placement_types import Partial
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
     parallelize_module,
     RowwiseParallel,
 )
+from torch.distributed.tensor.placement_types import Partial
 from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
     requires_accelerator_dist_backend,
@@ -179,7 +179,6 @@ class TestDTensorMetaAndValidation(TestCase):
         # 5. Test PipeliningDTensorError when given non-DTensor
         regular_tensor = torch.randn(8, 16)
         with self.assertRaises(PipeliningDTensorError) as ctx:
-            # type: ignore intentionally passing wrong type to test error handling
             validate_dtensor_metadata("test_not_dtensor", meta, regular_tensor)  # type: ignore[arg-type]
         self.assertIn("expected DTensor", str(ctx.exception))
 
@@ -294,27 +293,27 @@ class TestStaticMetadataInference(DTensorPPTestBase):
         )
 
         # 1. Verify _inputs_dtensor_meta populated from input_args
-        assert stage._inputs_dtensor_meta is not None
+        self.assertIsNotNone(stage._inputs_dtensor_meta)
         self.assertEqual(len(stage._inputs_dtensor_meta), 1)
-        assert stage._inputs_dtensor_meta[0] is not None
+        self.assertIsNotNone(stage._inputs_dtensor_meta[0])
         self.assertEqual(stage._inputs_dtensor_meta[0].placements, (Replicate(),))
 
         # 2. Verify _outputs_dtensor_meta populated from output_args
-        assert stage._outputs_dtensor_meta is not None
+        self.assertIsNotNone(stage._outputs_dtensor_meta)
         self.assertEqual(len(stage._outputs_dtensor_meta), 1)
-        assert stage._outputs_dtensor_meta[0] is not None
+        self.assertIsNotNone(stage._outputs_dtensor_meta[0])
         self.assertEqual(stage._outputs_dtensor_meta[0].placements, (Replicate(),))
 
         # 3. Verify _outputs_grad_dtensor_meta populated from output_grads
-        assert stage._outputs_grad_dtensor_meta is not None
+        self.assertIsNotNone(stage._outputs_grad_dtensor_meta)
         self.assertEqual(len(stage._outputs_grad_dtensor_meta), 1)
-        assert stage._outputs_grad_dtensor_meta[0] is not None
+        self.assertIsNotNone(stage._outputs_grad_dtensor_meta[0])
         self.assertEqual(stage._outputs_grad_dtensor_meta[0].placements, (Partial(),))
 
         # 4. Verify _inputs_grad_dtensor_meta populated from input_grads
-        assert stage._inputs_grad_dtensor_meta is not None
+        self.assertIsNotNone(stage._inputs_grad_dtensor_meta)
         self.assertEqual(len(stage._inputs_grad_dtensor_meta), 1)
-        assert stage._inputs_grad_dtensor_meta[0] is not None
+        self.assertIsNotNone(stage._inputs_grad_dtensor_meta[0])
         self.assertEqual(stage._inputs_grad_dtensor_meta[0].placements, (Partial(),))
 
         # 5. Verify mesh is cached from static DTensors
