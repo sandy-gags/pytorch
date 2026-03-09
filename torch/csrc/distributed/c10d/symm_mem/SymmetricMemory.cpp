@@ -491,16 +491,15 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
 
   m.def(
       "multimem_one_shot_all_reduce_out(Tensor input, str reduce_op, str group_name, Tensor(a!) out) -> Tensor(a!)");
-  m.register_symm_mem_args(
-      "multimem_one_shot_all_reduce_out", {"input", "out"});
+  m.register_symm_mem_args("multimem_one_shot_all_reduce_out", {"input"});
 
   m.def(
       "multimem_one_shot_reduce_out(Tensor input, str reduce_op, int root, str group_name, Tensor(a!) out) -> Tensor(a!)");
-  m.register_symm_mem_args("multimem_one_shot_reduce_out", {"input", "out"});
+  m.register_symm_mem_args("multimem_one_shot_reduce_out", {"input"});
 
   m.def(
       "multimem_all_gather_out(Tensor input, str group_name, Tensor(a!) out) -> Tensor(a!)");
-  m.register_symm_mem_args("multimem_all_gather_out", {"input", "out"});
+  m.register_symm_mem_args("multimem_all_gather_out", {"out"});
 
   m.def(
       "one_shot_all_reduce(Tensor input, str reduce_op, str group_name) -> Tensor");
@@ -508,17 +507,15 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
 
   m.def(
       "one_shot_all_reduce_out(Tensor input, str reduce_op, str group_name, Tensor(a!) out) -> Tensor(a!)");
-  m.register_symm_mem_args("one_shot_all_reduce_out", {"input", "out"});
+  m.register_symm_mem_args("one_shot_all_reduce_out", {"input"});
 
   m.def(
       "one_shot_all_reduce_copy(Tensor symm_buffer, Tensor local_input, str reduce_op, str group_name) -> Tensor");
-  m.register_symm_mem_args(
-      "one_shot_all_reduce_copy", {"symm_buffer", "local_input"});
+  m.register_symm_mem_args("one_shot_all_reduce_copy", {"symm_buffer"});
 
   m.def(
       "one_shot_all_reduce_copy_out(Tensor symm_buffer, Tensor local_input, str reduce_op, str group_name, Tensor(a!) out) -> Tensor(a!)");
-  m.register_symm_mem_args(
-      "one_shot_all_reduce_copy_out", {"symm_buffer", "local_input", "out"});
+  m.register_symm_mem_args("one_shot_all_reduce_copy_out", {"symm_buffer"});
 
   m.def(
       "two_shot_all_reduce_(Tensor(a!) input, str reduce_op, str group_name) -> Tensor(a!)");
@@ -527,12 +524,12 @@ TORCH_LIBRARY_FRAGMENT(symm_mem, m) {
   // note this implementation also modified the input tensor
   m.def(
       "two_shot_all_reduce_out(Tensor(a!) input, str reduce_op, str group_name, Tensor(b!) output) -> Tensor(b!)");
-  m.register_symm_mem_args("two_shot_all_reduce_out", {"input", "output"});
+  m.register_symm_mem_args("two_shot_all_reduce_out", {"input"});
 
   // note this implementation also modified the input tensor
   m.def(
       "reduce_scatter_out(Tensor(a!) input, str group_name, bool split_last_dim, Tensor(b!) output) -> Tensor(b!)");
-  m.register_symm_mem_args("reduce_scatter_out", {"input", "output"});
+  m.register_symm_mem_args("reduce_scatter_out", {"input"});
 
   // An mm that supports consuming asynchronous input. It guarantees the
   // following rasterization order, and that the corresponding signal arrives

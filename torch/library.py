@@ -382,15 +382,10 @@ class Library:
             arg_names: list of argument names that require symmetric memory allocation.
 
         Example::
-            >>> # In a TORCH_LIBRARY_FRAGMENT block (from C++ or Python)
+            >>> # xdoctest: +SKIP(reason="illustrative example, not runnable")
             >>> my_lib = Library("symm_mem", "FRAGMENT")
             >>> my_lib.define("one_shot_all_reduce(Tensor input, str reduce_op, str group_name) -> Tensor")
             >>> my_lib.register_symm_mem_args("one_shot_all_reduce", ["input"])
-
-            >>> # For custom operators
-            >>> custom_lib = Library("mylib", "DEF")
-            >>> custom_lib.define("my_collective(Tensor input, str group) -> Tensor")
-            >>> custom_lib.register_symm_mem_args("my_collective", ["input"])
         """
         if isinstance(op_name, str):
             if "::" in op_name:
