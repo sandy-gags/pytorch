@@ -179,6 +179,15 @@ class LRScheduler:
         with _initial_mode(self):
             self.step()
 
+    def __repr__(self) -> str:  # noqa: D105
+        format_string = self.__class__.__name__ + " ("
+        for key in sorted(self.__dict__.keys()):
+            if key == "optimizer" or key.startswith("_"):
+                continue
+            format_string += f"\n    {key}: {self.__dict__[key]}"
+        format_string += "\n)"
+        return format_string
+
     def state_dict(self) -> dict[str, Any]:
         """Return the state of the scheduler as a :class:`dict`.
 
