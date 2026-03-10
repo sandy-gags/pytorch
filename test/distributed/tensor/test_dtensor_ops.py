@@ -365,7 +365,6 @@ dtensor_numeric_only_fails = {
 dtensor_fails_no_strategy = {
     xfail("_batch_norm_with_update"),
     xfail("_chunk_cat"),
-    xfail("_native_batch_norm_legit"),
     xfail("_unsafe_masked_index"),
     xfail("_unsafe_masked_index_put_accumulate"),
     xfail("_upsample_bilinear2d_aa"),
@@ -447,7 +446,6 @@ dtensor_fails_no_strategy = {
     xfail("nanmedian"),
     xfail("nanquantile"),
     xfail("nansum"),
-    xfail("native_batch_norm"),
     xfail("nn.functional.adaptive_avg_pool1d"),
     xfail("nn.functional.adaptive_avg_pool2d"),
     xfail("nn.functional.adaptive_avg_pool3d"),
