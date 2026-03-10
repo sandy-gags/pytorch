@@ -219,6 +219,13 @@ aten__scaled_grouped_mm = ExternKernelChoice(
     has_out_variant=False,
 )
 
+aten__scaled_grouped_mm_cublaslt = ExternKernelChoice(
+    torch._scaled_grouped_mm_cublaslt,
+    "at::_scaled_grouped_mm_cublaslt",
+    op_overload=aten._scaled_grouped_mm_cublaslt.default,
+    has_out_variant=False,
+)
+
 
 def can_use_triton_kernel(
     mat_a: TensorBox,
@@ -548,6 +555,40 @@ def tuned_scaled_grouped_mm(
         offs,
         bias,
         scale_result,
+        out_dtype,
+        use_fast_accum,
+        layout,
+    )
+
+
+@register_lowering(aten._scaled_grouped_mm_cublaslt.default, type_promotion_kind=None)
+def tuned_scaled_grouped_mm_cublaslt(
+    mat_a: TensorBox,
+    mat_b: TensorBox,
+    scale_a: TensorBox,
+    scale_b: TensorBox,
+    offs: Optional[TensorBox] = None,
+    bias: Optional[TensorBox] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    use_fast_accum: bool = False,
+    layout: Optional[Layout] = None,
+) -> TensorBox:
+    """Auto-tuning for _scaled_grouped_mm_cublaslt() operator."""
+
+    out_dtype = out_dtype or torch.bfloat16
+
+    return _tuned_grouped_mm_common(
+        "aten._scaled_grouped_mm_cublaslt.default",
+        "scaled_grouped_mm_cublaslt",
+        aten__scaled_grouped_mm_cublaslt,
+        triton_scaled_grouped_mm_template,
+        mat_a,
+        mat_b,
+        scale_a,
+        scale_b,
+        offs,
+        bias,
+        None,
         out_dtype,
         use_fast_accum,
         layout,
