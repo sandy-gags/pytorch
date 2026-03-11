@@ -49,6 +49,7 @@ from torch.fx.graph import _illegal_char_regex
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    TEST_CUDA,
 )
 
 
@@ -352,6 +353,36 @@ register_opaque_type(NestedValueSize, typ="value")
 register_opaque_type(OpaqueMultiplier, typ="reference")
 register_opaque_type(Color, typ="reference")
 register_opaque_type(ColorWithDescriptor, typ="reference")
+
+
+class StatefulObject(OpaqueBase):
+    def __init__(self, scale: float | torch.Tensor):
+        self.scale = scale
+
+
+register_opaque_type(
+    StatefulObject,
+    typ="reference",
+    guard_fn=lambda obj: [obj.scale] if not isinstance(obj.scale, torch.Tensor) else [],
+    members={"scale": MemberType.INLINED},
+)
+
+
+class StatefulObjectWithHiddenTensor(OpaqueBase):
+    """Opaque object where 'hidden' is deliberately not registered as a member."""
+
+    def __init__(self, scale, hidden):
+        self.scale = scale
+        self.hidden = hidden
+
+
+register_opaque_type(
+    StatefulObjectWithHiddenTensor,
+    typ="reference",
+    guard_fn=lambda obj: [],
+    # Only register 'scale'; 'hidden' is intentionally omitted
+    members={"scale": MemberType.INLINED},
+)
 
 
 # A tensor subclass (similar to TwoTensor) that also holds an opaque Counter
@@ -861,6 +892,18 @@ class TestOpaqueObject(TestCase):
         @torch.library.register_fake("_TestOpaqueObject::counter_start", lib=self.lib)
         def counter_start_fake(a: Counter) -> torch.Tensor:
             return torch.scalar_tensor(0, dtype=torch.int64)
+
+        @torch.library.custom_op(
+            "_TestOpaqueObject::scale_with_stateful_object", mutates_args=[]
+        )
+        def scale_with_stateful_object(
+            x: torch.Tensor, state: StatefulObject
+        ) -> torch.Tensor:
+            return x * state.scale
+
+        @scale_with_stateful_object.register_fake
+        def _(x, state):
+            return torch.empty_like(x)
 
         super().setUp()
 
@@ -3052,6 +3095,95 @@ def forward(self, p_linear_weight, p_linear_bias, obj_lifted_custom_0, x):
         res2 = opt_f(x, "square")
         self.assertEqual(res2, f(x, "square"))
         self.assertEqual(cnt.frame_count, 1)
+
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    def test_cudagraph_opaque_object_basic(self):
+        """Reference-type opaque object + custom_op works with CUDA graphs."""
+
+        def fn(x, state):
+            return torch.ops._TestOpaqueObject.scale_with_stateful_object(x, state)
+
+        x = torch.ones(8, device="cuda")
+        state = StatefulObject(scale=0.5)
+
+        eager_out = fn(x, state)
+
+        counters.clear()
+        compiled_fn = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+        # Warmup runs (recording + first replays)
+        for _ in range(3):
+            compiled_out = compiled_fn(x, state)
+
+        self.assertEqual(compiled_out, eager_out)
+        self.assertGreater(
+            counters["inductor"]["cudagraph_recorded_non_static_inputs"], 0
+        )
+
+        # Update the state and verify correctness on replay
+        state.scale = 1.0
+        compiled_out = compiled_fn(x, state)
+        expected = fn(x, state)
+        self.assertEqual(compiled_out, expected)
+
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    def test_cudagraph_opaque_object_with_tensor_member(self):
+        """Opaque object with CUDA tensor member works across cudagraph replays."""
+
+        def fn(x, state):
+            return torch.ops._TestOpaqueObject.scale_with_stateful_object(x, state)
+
+        weight = torch.tensor([2.0], device="cuda")
+        x = torch.randn(1, device="cuda")
+        state = StatefulObject(scale=torch.tensor([2.0], device="cuda"))
+
+        eager_out = fn(x, state)
+
+        counters.clear()
+        compiled_fn = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+        for _ in range(3):
+            compiled_out = compiled_fn(x, state)
+
+        self.assertEqual(compiled_out, eager_out)
+        self.assertGreater(
+            counters["inductor"]["cudagraph_recorded_non_static_inputs"], 0
+        )
+
+        # Update the tensor member and verify correctness on replay
+        state.scale = torch.tensor([3.0], device="cuda")
+        compiled_out = compiled_fn(x, state)
+        expected = fn(x, state)
+        self.assertEqual(compiled_out, expected)
+
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    def test_cudagraph_opaque_unregistered_tensor_member_errors(self):
+        @torch.library.custom_op(
+            "_TestOpaqueObject::use_hidden_tensor", mutates_args=[]
+        )
+        def use_hidden_tensor(
+            x: torch.Tensor, obj: StatefulObjectWithHiddenTensor
+        ) -> torch.Tensor:
+            return x * obj.scale + obj.hidden
+
+        @use_hidden_tensor.register_fake
+        def _(x, obj):
+            return torch.empty_like(x)
+
+        def fn(x, obj):
+            return torch.ops._TestOpaqueObject.use_hidden_tensor(x, obj)
+
+        x = torch.ones(4, device="cuda")
+        obj = StatefulObjectWithHiddenTensor(
+            scale=torch.tensor([2.0], device="cuda"),
+            hidden=torch.tensor([1.0], device="cuda"),
+        )
+
+        compiled_fn = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+        with self.assertRaisesRegex(
+            AssertionError,
+            r"attribute hidden of .* is a CUDA tensor but not a registered member",
+        ):
+            for _ in range(3):
+                compiled_fn(x, obj)
 
     def test_subclass_parametrization_with_opaque_attrs(self):
         """unwrap_tensor_subclass_parameters should handle non-tensor attrs."""
