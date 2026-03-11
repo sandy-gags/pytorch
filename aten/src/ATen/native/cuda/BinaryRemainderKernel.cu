@@ -37,6 +37,11 @@ void remainder_kernel_cuda(TensorIteratorBase& iter) {
 #else
     AT_DISPATCH_INTEGRAL_TYPES(iter.common_dtype(), "remainder_cuda", [&]() {
       gpu_kernel_with_scalars(iter, []GPU_LAMBDA(scalar_t a, scalar_t b) -> scalar_t {
+        if constexpr (std::is_same_v<scalar_t, uint8_t>) {
+          if (b == 0) {
+            return std::numeric_limits<uint8_t>::max();
+          }
+        }
         scalar_t r = a % b;
         if (r != 0 && c10::signs_differ(r, b)) {
           r += b;
