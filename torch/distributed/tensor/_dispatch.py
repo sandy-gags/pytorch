@@ -477,13 +477,16 @@ class OpDispatcher:
                     raise AssertionError
 
                 if torch.Tag.inplace_view in op_call.tags:
-                    # Inplace view ops may change tensor meta. Update both
-                    # spec and local tensor -- redistribution may produce a
-                    # new local tensor.
+                    # Inplace view ops (squeeze_, unsqueeze_, t_, transpose_)
+                    # may change tensor meta and placements. When placements
+                    # change, redistribute_local_args produces a new local
+                    # tensor that must be written back.
                     # See https://github.com/pytorch/pytorch/issues/174136
                     args[0]._spec = output_spec
                     if not isinstance(local_results, torch.Tensor):
-                        raise AssertionError
+                        raise AssertionError(
+                            f"Expected local_results to be a Tensor, got {type(local_results)}"
+                        )
                     args[0]._local_tensor = local_results
                     return return_and_correct_aliasing(op_call, args, kwargs, args[0])
                 else:
