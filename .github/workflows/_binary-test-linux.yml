@@ -64,6 +64,11 @@ on:
         required: true
         type: string
         description: Hardware to run this job on. Valid values are linux.4xlarge, linux.g4dn.4xlarge.nvidia.gpu, linux.arm64.2xlarge, and linux.rocm.gpu
+      timeout-minutes:
+        required: false
+        default: 240
+        type: number
+        description: timeout for the job
     secrets:
       github-token:
         required: true
@@ -75,7 +80,7 @@ permissions:
 jobs:
   test:
     runs-on: ${{ inputs.runner_prefix}}${{ inputs.runs_on }}
-    timeout-minutes: 240
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
       PYTORCH_ROOT: ${{ inputs.PYTORCH_ROOT }}
       PACKAGE_TYPE: ${{ inputs.PACKAGE_TYPE }}
@@ -199,13 +204,15 @@ jobs:
 
       - name: Calculate docker image
         id: calculate-docker-image
-        if: ${{ steps.filter.outputs.is-test-matrix-empty == 'False' && inputs.build_environment != 'linux-s390x-binary-manywheel' }}
-        uses: pytorch/test-infra/.github/actions/calculate-docker-image@main
+        if: ${{ steps.filter.outputs.is-test-matrix-empty == 'False' }}
+        uses: AlekseiNikiforovIBM/pytorch-test-infra/.github/actions/calculate-docker-image@s390x-calculate-docker-image
         with:
+          docker-build-script: ${{ inputs.build_environment != 'linux-s390x-binary-manywheel' && './build.sh' || './manywheel/build.sh' }}
           docker-registry: ${{ startsWith(github.event.ref, 'refs/tags/ciflow/') && '308535385114.dkr.ecr.us-east-1.amazonaws.com' || 'docker.io' }}
           docker-image-name: ${{ inputs.DOCKER_IMAGE }}
           custom-tag-prefix: ${{ inputs.DOCKER_IMAGE_TAG_PREFIX }}
           docker-build-dir: .ci/docker
+          use-aws: ${{ inputs.build_environment != 'linux-s390x-binary-manywheel' }}
           working-directory: pytorch
 
       - name: Pull Docker image
@@ -218,7 +225,7 @@ jobs:
         if: ${{ steps.filter.outputs.is-test-matrix-empty == 'False' }}
         uses: ./pytorch/.github/actions/test-pytorch-binary
         env:
-          DOCKER_IMAGE: ${{ steps.calculate-docker-image.outputs.docker-image || format('{0}:{1}', inputs.DOCKER_IMAGE, inputs.DOCKER_IMAGE_TAG_PREFIX) }}
+          DOCKER_IMAGE: ${{ steps.calculate-docker-image.outputs.docker-image }}
 
       - name: Teardown Linux
         if: always() && inputs.build_environment != 'linux-s390x-binary-manywheel'
@@ -229,3 +236,21 @@ jobs:
         uses: ./pytorch/.github/actions/chown-workspace
         with:
           ALPINE_IMAGE: ${{ inputs.ALPINE_IMAGE }}
+
+      - name: Cleanup docker
+        if: always() && inputs.build_environment == 'linux-s390x-binary-manywheel'
+        shell: bash
+        run: |
+          # on s390x stop the container for clean worker stop
+          docker stop -a || true
+          docker kill -a || true
+
+          # If podman build command is interrupted,
+          # it can leave a couple of processes still running.
+          # Order them to stop for clean shutdown.
+          # It looks like sometimes some processes remain
+          # after first cleanup.
+          # Wait a bit and do cleanup again. It looks like it helps.
+          docker system prune --build -f || true
+          sleep 60
+          docker system prune --build -f || true
