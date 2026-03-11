@@ -433,7 +433,7 @@ def foreach_all_gather_copy_out(
 
 @torch.no_grad()
 def foreach_reduce(
-    fsdp_params: list[FSDPParam],
+    fsdp_params: list[FSDPParam | None],
     unsharded_grads: list[torch.Tensor],
     reduce_scatter_group: dist.ProcessGroup,
     reduce_scatter_stream: torch.Stream,
@@ -492,7 +492,7 @@ def foreach_reduce(
         for i, (fsdp_param, unsharded_grad) in enumerate(
             zip(fsdp_params, unsharded_grads)
         ):
-            if (shard_dim := fsdp_param.fsdp_placement.dim) == 0:
+            if fsdp_param is None or (shard_dim := fsdp_param.fsdp_placement.dim) == 0:
                 continue
             if unsharded_grad.size(shard_dim) % world_size != 0:
                 raise AssertionError(
@@ -593,6 +593,9 @@ def foreach_reduce(
         for padded_unsharded_size, fsdp_param in zip(
             padded_unsharded_sizes, fsdp_params
         ):
+            if fsdp_param is None:
+                flat_grad_offset += padded_unsharded_size.numel() // world_size
+                continue
             # Assume even sharding for Shard(i), i > 0; otherwise would require
             # copy-out for contiguous strides
             new_sharded_grad = torch.as_strided(
