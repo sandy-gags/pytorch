@@ -9261,10 +9261,16 @@ class StorageBox(MutableBox):
                 heavy_ops = ["exp", "sigmoid"]  # a list of heavy ops
                 if any(x in opcount.used_ops for x in heavy_ops):
                     return True
-            return (
-                self.num_reads() > config.realize_reads_threshold
-                or self.has_large_inner_fn()
-            )
+            num_reads = self.num_reads()
+            if num_reads > config.realize_reads_threshold:
+                return True
+            if self.has_large_inner_fn():
+                return True
+            # Cost model: inlining duplicates all reads across each user;
+            # materializing adds one write but each user reads one buffer.
+            # Break ties toward materializing to prevent cascading read
+            # accumulation in chains (e.g. residual adds in transformers).
+            return num_reads * users >= num_reads + 1 + users
         return False
 
     def mark_reuse(self, users: int) -> None:
