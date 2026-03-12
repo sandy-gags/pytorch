@@ -5208,6 +5208,145 @@ class TestMPS(TestCaseMPS):
         x_mps = x_cpu.to("mps")
         self.assertEqual(x_cpu.all(), x_mps.all().cpu())
 
+    def test_all_any_multi_dims(self):
+        def helper(shape, dims_list):
+            input_xs = []
+            prod = 1
+
+            for i in range(len(shape)):
+                prod *= shape[i]
+            input_xs.append(torch.randn(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape).bool())
+
+            for cpu_x in input_xs:
+                x = cpu_x.detach().clone().to('mps')
+                for dims in dims_list:
+                    for keepdim in [True, False]:
+                        y_all = torch.all(x, dim=dims, keepdim=keepdim)
+                        refy_all = torch.all(cpu_x, dim=dims, keepdim=keepdim)
+                        self.assertEqual(y_all, refy_all)
+
+                        y_any = torch.any(x, dim=dims, keepdim=keepdim)
+                        refy_any = torch.any(cpu_x, dim=dims, keepdim=keepdim)
+                        self.assertEqual(y_any, refy_any)
+
+        helper((2, 3), [[0, 1]])
+        helper((2, 3, 4), [[0, 1], [1, 2], [0, 1, 2]])
+        helper((2, 3, 4, 5), [[0, 1], [1, 2, 3], [0, 1, 2]])
+
+    def test_all_any_dims_none_and_empty(self):
+        def helper(shape):
+            input_xs = []
+            prod = 1
+
+            for i in range(len(shape)):
+                prod *= shape[i]
+            input_xs.append(torch.randn(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape).bool())
+
+            for cpu_x in input_xs:
+                x = cpu_x.detach().clone().to('mps')
+                for keepdim in [True, False]:
+                    y_all = torch.all(x, dim=None, keepdim=keepdim)
+                    refy_all = torch.all(cpu_x, dim=None, keepdim=keepdim)
+                    self.assertEqual(y_all, refy_all)
+
+                    y_any = torch.any(x, dim=None, keepdim=keepdim)
+                    refy_any = torch.any(cpu_x, dim=None, keepdim=keepdim)
+                    self.assertEqual(y_any, refy_any)
+
+                y_all_empty = torch.all(x, dim=[])
+                refy_all_empty = torch.all(cpu_x, dim=[])
+                self.assertEqual(y_all_empty, refy_all_empty)
+                self.assertEqual(y_all_empty.shape, x.shape)
+
+                y_any_empty = torch.any(x, dim=[])
+                refy_any_empty = torch.any(cpu_x, dim=[])
+                self.assertEqual(y_any_empty, refy_any_empty)
+                self.assertEqual(y_any_empty.shape, x.shape)
+
+        helper((2, 3))
+        helper((2, 3, 4))
+
+    def test_all_any_negative_dims(self):
+        def helper(shape):
+            input_xs = []
+            prod = 1
+
+            for i in range(len(shape)):
+                prod *= shape[i]
+            input_xs.append(torch.randn(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape).bool())
+
+            for cpu_x in input_xs:
+                x = cpu_x.detach().clone().to('mps')
+                if len(shape) == 3:
+                    for dims in [[-1, -2], [-2, -3], [-1, -2, -3]]:
+                        y_all = torch.all(x, dim=dims)
+                        refy_all = torch.all(cpu_x, dim=dims)
+                        self.assertEqual(y_all, refy_all)
+
+                        y_any = torch.any(x, dim=dims)
+                        refy_any = torch.any(cpu_x, dim=dims)
+                        self.assertEqual(y_any, refy_any)
+
+        helper((2, 3, 4))
+
+    def test_all_any_duplicate_dims_error(self):
+        def helper(shape):
+            input_xs = []
+            prod = 1
+
+            for i in range(len(shape)):
+                prod *= shape[i]
+            input_xs.append(torch.randn(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.float).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape))
+            input_xs.append(torch.arange(0, prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.ones(prod, dtype=torch.int).reshape(shape).bool())
+            input_xs.append(torch.zeros(prod, dtype=torch.int).reshape(shape).bool())
+
+            for cpu_x in input_xs:
+                x = cpu_x.detach().clone().to('mps')
+                error_msg = r'appears multiple times in the list of dims'
+                for fn in [torch.all, torch.any]:
+                    with self.assertRaisesRegex(RuntimeError, error_msg):
+                        fn(x, dim=[1, 1])
+                    if len(shape) > 2:
+                        with self.assertRaisesRegex(RuntimeError, error_msg):
+                            fn(x, dim=[0, 0, 1])
+
+        helper((2, 3))
+        helper((2, 3, 4))
+
     # Test forward min
     def test_min_el(self):
         def helper(n, c, h, w):
@@ -13420,8 +13559,6 @@ class TestMetalLibrary(TestCaseMPS):
         # Every value should be 0 since xindex/65536 == 0 for xindex in [0,127]
         for i in [0, 5, 6, 7, 63, 64]:
             self.assertEqual(out[i], 0)
-
-
 
 # TODO: Actually instantiate that test for the "mps" device to better reflect what it is doing.
 # This requires mps to be properly registered in the device generic test framework which is not the
