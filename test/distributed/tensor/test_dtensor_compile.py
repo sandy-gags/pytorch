@@ -899,6 +899,29 @@ def forward(self, arg0_1, arg1_1):
         out2 = torch.compile(fn, backend="eager")(x)
         self.assertEqual(out, out2)
 
+    def test_squeeze_inplace_compile(self):
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+
+        # squeeze_ changes ndim from 3 to 2, then matmul uses
+        # the 2D shape — so the squeeze can't be optimized away.
+        def fn(x, w):
+            y = x.clone()
+            y.squeeze_(0)
+            return y @ w
+
+        x = DTensor.from_local(
+            torch.randn(1, 4, 4), mesh, [Replicate()], run_check=False
+        )
+        w = DTensor.from_local(
+            torch.randn(4, 4), mesh, [Replicate()], run_check=False
+        )
+        ref = fn(x, w)
+        opt_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        res = opt_fn(x, w)
+        self.assertEqual(ref.shape, res.shape)
+        self.assertEqual(ref.placements, res.placements)
+        self.assertEqual(ref.to_local(), res.to_local())
+
     def test_dtensor_noncontiguous_output(self):
         mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
 
