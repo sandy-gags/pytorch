@@ -8,6 +8,7 @@
 #include <ATen/native/xpu/Blas.h>
 #include <ATen/xpu/XPUScaledBlas.h>
 #include <torch/library.h>
+#include <functional>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -77,10 +78,14 @@ bool is_desired_scaling(
     const at::Tensor& t,
     const at::Tensor& scale,
     ScalingType desired_scaling) {
-  auto result = desired_scaling == ScalingType::TensorWise
-      ? is_tensorwise_scaling(t, scale)
-      : is_rowwise_scaling(t, scale);
-  return result;
+  switch (desired_scaling) {
+    case ScalingType::TensorWise:
+      return is_tensorwise_scaling(t, scale);
+    case ScalingType::RowWise:
+      return is_rowwise_scaling(t, scale);
+    default:
+      return false;
+  }
 }
 
 std::pair<ScalingType, ScalingType> get_joint_scaling(
@@ -364,7 +369,7 @@ namespace scaled_blas = at::native::scaled;
 using scaled_blas::convert_int_to_enum;
 using scaled_blas::ScaledGemmImplementation;
 
-std::array<std::tuple<std::string, acceptance_fn, ScaledGemmImplementation>, 2>
+std::array<std::tuple<std::string, acceptance_fn, ScaledGemmImplementation>, 5>
     scale_kernel_dispatch = {{
         {"tensorwise_tensorwise",
          scaled_blas::check_tensorwise_recipe,
@@ -372,7 +377,42 @@ std::array<std::tuple<std::string, acceptance_fn, ScaledGemmImplementation>, 2>
         {"rowwise_rowwise",
          scaled_blas::check_rowwise_recipe,
          ScaledGemmImplementation::ROWWISE_ROWWISE},
-
+        {"block_1x128_128x128",
+         std::bind(
+             scaled_blas::check_deepseek_recipe,
+             ScalingType::BlockWise1x128,
+             ScalingType::BlockWise128x128,
+             _1,
+             _2,
+             _3,
+             _4,
+             _5,
+             _6),
+         ScaledGemmImplementation::BLOCK_1x128_128x128},
+        {"block_128x128_1x128",
+         std::bind(
+             scaled_blas::check_deepseek_recipe,
+             ScalingType::BlockWise128x128,
+             ScalingType::BlockWise1x128,
+             _1,
+             _2,
+             _3,
+             _4,
+             _5,
+             _6),
+         ScaledGemmImplementation::BLOCK_128x128_1x128},
+        {"block_1x128_1x128",
+         std::bind(
+             scaled_blas::check_deepseek_recipe,
+             ScalingType::BlockWise1x128,
+             ScalingType::BlockWise1x128,
+             _1,
+             _2,
+             _3,
+             _4,
+             _5,
+             _6),
+         ScaledGemmImplementation::BLOCK_1x128_1x128},
     }};
 
 Tensor& _scaled_tensorwise_tensorwise(
@@ -463,6 +503,252 @@ Tensor& _scaled_rowwise_rowwise(
 
   auto scaling_choice_a = ScalingType::RowWise;
   auto scaling_choice_b = ScalingType::RowWise;
+
+  _scaled_gemm(
+      mat_a,
+      mat_b,
+      scale_a,
+      scale_b,
+      scaling_choice_a,
+      scaling_choice_b,
+      bias,
+      use_fast_accum,
+      out);
+
+  return out;
+}
+
+Tensor& _scaled_block1x128_block1x128(
+    const Tensor& mat_a,
+    const Tensor& mat_b,
+    const Tensor& scale_a,
+    const Tensor& scale_b,
+    const std::optional<Tensor>& bias,
+    const c10::ScalarType out_dtype,
+    const bool use_fast_accum,
+    Tensor& out) {
+  // A: [M, K], B: [K, N] are FP8, scales are fp32
+  //
+  //          |  shape    | stride
+  //  --------|-----------|--------
+  //  A       | [M, K]    | row-major
+  //  B       | [K, N]    | col-major
+  //
+  // Scale layout vs CUDA:
+  //   CUDA (col-major, mirrors cuBLAS col-major A/B convention):
+  //     scale_a: [M, K//128]   stride (1, M)   <- scale_a[:,kb] contiguous
+  //     scale_b: [N, K//128]   stride (1, N)   <- scale_b[:,kb] contiguous
+  //   XPU (row-major, PyTorch-native convention):
+  //     scale_a: [M, K//128]   stride (K//128, 1)
+  //     scale_b: [K//128, N]   stride (N, 1)
+
+  // check types
+  TORCH_CHECK_VALUE(
+      isFloat8Type(mat_a.scalar_type()) && isFloat8Type(mat_b.scalar_type()),
+      "mat_a and mat_b must be fp8 types, got: ",
+      mat_a.scalar_type(),
+      mat_b.scalar_type());
+
+  const int64_t M = mat_a.sizes()[0];
+  const int64_t K = mat_a.sizes()[1];
+  const int64_t N = mat_b.sizes()[1];
+
+  // scale_a: [M, K//128], row-major stride (K//128, 1)
+  TORCH_CHECK_VALUE(
+      scale_a.size(0) == M && scale_a.size(1) == ceil_div<int64_t>(K, 128) &&
+          scale_a.scalar_type() == kFloat,
+      "scale_a must have shape ",
+      M,
+      " x ",
+      ceil_div<int64_t>(K, 128),
+      " Float elements, got ",
+      scale_a.sizes());
+  TORCH_CHECK_VALUE(
+      scale_a.stride(1) == 1,
+      "scale_a must be row-major (stride(1) == 1); got: ",
+      scale_a.strides());
+
+  // scale_b: [K//128, N], row-major stride (N, 1) — same K//128 x N grid as
+  // CUDA's [N, K//128], axes swapped to match row-major layout
+  TORCH_CHECK_VALUE(
+      scale_b.size(0) == ceil_div<int64_t>(K, 128) && scale_b.size(1) == N &&
+          scale_b.scalar_type() == kFloat,
+      "scale_b must have shape ",
+      ceil_div<int64_t>(K, 128),
+      " x ",
+      N,
+      " Float elements, got ",
+      scale_b.sizes());
+  TORCH_CHECK_VALUE(
+      scale_b.stride(1) == 1,
+      "scale_b must be row-major (stride(1) == 1); got: ",
+      scale_b.strides());
+
+  auto scaling_choice_a = ScalingType::BlockWise1x128;
+  auto scaling_choice_b = ScalingType::BlockWise1x128;
+
+  _scaled_gemm(
+      mat_a,
+      mat_b,
+      scale_a,
+      scale_b,
+      scaling_choice_a,
+      scaling_choice_b,
+      bias,
+      use_fast_accum,
+      out);
+
+  return out;
+}
+
+Tensor& _scaled_block128x128_block1x128(
+    const Tensor& mat_a,
+    const Tensor& mat_b,
+    const Tensor& scale_a,
+    const Tensor& scale_b,
+    const std::optional<Tensor>& bias,
+    const c10::ScalarType out_dtype,
+    const bool use_fast_accum,
+    Tensor& out) {
+  // A: [M, K], B: [K, N] are FP8, scales are fp32
+  //
+  //          |  shape    | stride
+  //  --------|-----------|--------
+  //  A       | [M, K]    | row-major
+  //  B       | [K, N]    | col-major
+  //
+  // Scale layout vs CUDA:
+  //   CUDA (col-major, mirrors cuBLAS col-major A/B convention):
+  //     scale_a: [round_up(K//128,4), M//128]  stride (1, round_up(K//128,4))
+  //     scale_b: [N, K//128]                   stride (1, N)
+  //   XPU (row-major, PyTorch-native convention, no L4 padding):
+  //     scale_a: [M//128, K//128]  stride (K//128, 1)
+  //     scale_b: [K//128, N]       stride (N, 1)
+  TORCH_CHECK_VALUE(
+      isFloat8Type(mat_a.scalar_type()) && isFloat8Type(mat_b.scalar_type()),
+      "mat_a and mat_b must be fp8 types, got: ",
+      mat_a.scalar_type(),
+      mat_b.scalar_type());
+
+  const int64_t M = mat_a.sizes()[0];
+  const int64_t K = mat_a.sizes()[1];
+  const int64_t N = mat_b.sizes()[1];
+
+  // scale_a: [M//128, K//128], row-major stride (K//128, 1)
+  TORCH_CHECK_VALUE(
+      scale_a.size(0) == ceil_div<int64_t>(M, 128) &&
+          scale_a.size(1) == ceil_div<int64_t>(K, 128) &&
+          scale_a.scalar_type() == kFloat,
+      "scale_a must have shape ",
+      ceil_div<int64_t>(M, 128),
+      " x ",
+      ceil_div<int64_t>(K, 128),
+      " Float elements, got ",
+      scale_a.sizes());
+  TORCH_CHECK_VALUE(
+      scale_a.stride(1) == 1,
+      "scale_a must be row-major (stride(1) == 1); got: ",
+      scale_a.strides());
+
+  // scale_b: [K//128, N], row-major stride (N, 1) — same K//128 x N grid as
+  // CUDA's [N, K//128], axes swapped to match row-major layout
+  TORCH_CHECK_VALUE(
+      scale_b.size(0) == ceil_div<int64_t>(K, 128) && scale_b.size(1) == N &&
+          scale_b.scalar_type() == kFloat,
+      "scale_b must have shape ",
+      ceil_div<int64_t>(K, 128),
+      " x ",
+      N,
+      " Float elements, got ",
+      scale_b.sizes());
+  TORCH_CHECK_VALUE(
+      scale_b.stride(1) == 1,
+      "scale_b must be row-major (stride(1) == 1); got: ",
+      scale_b.strides());
+
+  auto scaling_choice_a = ScalingType::BlockWise128x128;
+  auto scaling_choice_b = ScalingType::BlockWise1x128;
+
+  _scaled_gemm(
+      mat_a,
+      mat_b,
+      scale_a,
+      scale_b,
+      scaling_choice_a,
+      scaling_choice_b,
+      bias,
+      use_fast_accum,
+      out);
+
+  return out;
+}
+
+Tensor& _scaled_block1x128_block128x128(
+    const Tensor& mat_a,
+    const Tensor& mat_b,
+    const Tensor& scale_a,
+    const Tensor& scale_b,
+    const std::optional<Tensor>& bias,
+    const c10::ScalarType out_dtype,
+    const bool use_fast_accum,
+    Tensor& out) {
+  // A: [M, K], B: [K, N] are FP8, scales are fp32
+  //
+  //          |  shape    | stride
+  //  --------|-----------|--------
+  //  A       | [M, K]    | row-major
+  //  B       | [K, N]    | col-major
+  //
+  // Scale layout vs CUDA:
+  //   CUDA (col-major, mirrors cuBLAS col-major A/B convention):
+  //     scale_a: [M, K//128]                   stride (1, M)
+  //     scale_b: [round_up(K//128,4), N//128]  stride (1, round_up(K//128,4))
+  //   XPU (row-major, PyTorch-native convention, no L4 padding):
+  //     scale_a: [M, K//128]       stride (K//128, 1)
+  //     scale_b: [K//128, N//128]  stride (N//128, 1)
+  TORCH_CHECK_VALUE(
+      isFloat8Type(mat_a.scalar_type()) && isFloat8Type(mat_b.scalar_type()),
+      "mat_a and mat_b must be fp8 types, got: ",
+      mat_a.scalar_type(),
+      mat_b.scalar_type());
+
+  int64_t M = mat_a.size(0);
+  int64_t K = mat_a.size(1);
+  int64_t N = mat_b.size(1);
+
+  // scale_a: [M, K//128], row-major stride (K//128, 1)
+  TORCH_CHECK_VALUE(
+      scale_a.size(0) == M && scale_a.size(1) == ceil_div<int64_t>(K, 128) &&
+          scale_a.scalar_type() == kFloat,
+      "scale_a must have shape ",
+      M,
+      " x ",
+      ceil_div<int64_t>(K, 128),
+      " Float elements, got ",
+      scale_a.sizes());
+  TORCH_CHECK_VALUE(
+      scale_a.stride(1) == 1,
+      "scale_a must be row-major (stride(1) == 1); got: ",
+      scale_a.strides());
+  // scale_b: [K//128, N//128], row-major stride (N//128, 1) — no L4 padding vs
+  // CUDA's [round_up(K//128, 4), N//128]
+  TORCH_CHECK_VALUE(
+      scale_b.size(0) == ceil_div<int64_t>(K, 128) &&
+          scale_b.size(1) == ceil_div<int64_t>(N, 128) &&
+          scale_b.scalar_type() == kFloat,
+      "scale_b must have shape ",
+      ceil_div<int64_t>(K, 128),
+      " x ",
+      ceil_div<int64_t>(N, 128),
+      " Float elements, got ",
+      scale_b.sizes());
+  TORCH_CHECK_VALUE(
+      scale_b.stride(1) == 1,
+      "scale_b must be row-major (stride(1) == 1); got: ",
+      scale_b.strides());
+
+  auto scaling_choice_a = ScalingType::BlockWise1x128;
+  auto scaling_choice_b = ScalingType::BlockWise128x128;
 
   _scaled_gemm(
       mat_a,
@@ -665,6 +951,24 @@ Tensor& _scaled_mm_xpu_v2_out(
       ", 1) and scale_b should be (1, ",
       mat_b.size(1),
       "), and both should be contiguous.\n"
+      "- For BlockWise 1x128 scaling, a and b should be float8, scales should be float, scale_a should be (",
+      mat_a.size(0),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(1), 128),
+      ") and scale_b should be (",
+      ceil_div<int64_t>(mat_b.size(0), 128),
+      ", ",
+      mat_b.size(1),
+      "), and both should be outer-dim-major.\n"
+      "- For BlockWise 128x128 scaling, a and b should be float8, scales should be float, scale_a should be (",
+      ceil_div<int64_t>(mat_a.size(0), 128),
+      ", ",
+      ceil_div<int64_t>(mat_a.size(1), 128),
+      ") and scale_b should be (",
+      ceil_div<int64_t>(mat_b.size(0), 128),
+      ", ",
+      ceil_div<int64_t>(mat_b.size(1), 128),
+      "), and both should be near-inner-dim-major (with 16-byte aligned strides).\n"
       "Got mat_a.dtype()=",
       mat_a.scalar_type(),
       ", scale_a[0].dtype()=",
@@ -700,6 +1004,36 @@ Tensor& _scaled_mm_xpu_v2_out(
         out);
   } else if (gemm_impl == ScaledGemmImplementation::ROWWISE_ROWWISE) {
     return _scaled_rowwise_rowwise(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias,
+        out_dtype_,
+        use_fast_accum,
+        out);
+  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_128x128_1x128) {
+    return _scaled_block128x128_block1x128(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias,
+        out_dtype_,
+        use_fast_accum,
+        out);
+  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_1x128_128x128) {
+    return _scaled_block1x128_block128x128(
+        mat_a,
+        mat_b,
+        scale_a[0],
+        scale_b[0],
+        bias,
+        out_dtype_,
+        use_fast_accum,
+        out);
+  } else if (gemm_impl == ScaledGemmImplementation::BLOCK_1x128_1x128) {
+    return _scaled_block1x128_block1x128(
         mat_a,
         mat_b,
         scale_a[0],
