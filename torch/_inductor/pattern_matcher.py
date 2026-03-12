@@ -90,6 +90,15 @@ NodeOrConstant = Constant | torch.fx.Node
 backend = os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_BACKEND", "inductor")
 
 
+def _should_debug_node(node_name: str) -> bool:
+    debug_env = os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_DEBUG")
+    if not debug_env:
+        return False
+    if debug_env == "all":
+        return True
+    return node_name in debug_env.split(",")
+
+
 class SearchFn(Protocol):
     __name__: str
 
@@ -1150,6 +1159,9 @@ class ReplacementPatternEntry(PatternEntry):
     """
 
     normalize_args: Callable[..., list[Any]]
+    pattern_name: typing.Optional[str] = (
+        None  # Unique identifier for per-pattern telemetry
+    )
 
     @staticmethod
     def replace_with_graph(
@@ -1444,6 +1456,7 @@ def register_replacement(
     exclusive_arg_names: Sequence[str] = (),
     search_fn_pattern: PatternExpr | None = None,
     skip_duplicates: bool = False,
+    pattern_name: str | None = None,
 ) -> bool:
     """
     Create a replacement rule based on example functions that get traced
@@ -1577,7 +1590,7 @@ def register_replacement(
             assert node is not None
             specific_pattern_match = specific_pattern.match(node)
 
-            if os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_DEBUG") == node.name:
+            if _should_debug_node(node.name):
                 log.warning(
                     "Specific pattern match: %s%s %s %s",
                     node,
@@ -1647,6 +1660,7 @@ def register_replacement(
             pattern=pattern,
             extra_check=check_fn,
             normalize_args=normalize_args,
+            pattern_name=pattern_name,
         )
         pattern.register(pass_dicts)
         return pattern.pattern  # type: ignore[return-value]
@@ -1804,6 +1818,7 @@ def gen_register_replacement(
         exclusive_arg_names,
         search_fn_pattern=pat,
         skip_duplicates=skip_duplicates,
+        pattern_name=unique_name,
     )
 
 
@@ -1990,6 +2005,10 @@ def _wrap_bound_method(fn: Any, argnames: list[str]) -> Any:
 
 
 class PatternMatcherPass:
+    """
+    Registry of patterns to match and replace in FX graphs.
+    """
+
     def __init__(
         self,
         pass_name: str | None = None,
@@ -2066,7 +2085,7 @@ class PatternMatcherPass:
                         != 1
                     ):
                         continue
-                    if os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_DEBUG") == node.name:
+                    if _should_debug_node(node.name):
                         log.warning("%s%s %s %s", node, node.args, m, entry.pattern)
 
                     if is_match(m) and guard_or_false(entry.extra_check(m)):
@@ -2074,6 +2093,19 @@ class PatternMatcherPass:
                         entry.apply(m, graph, node)
                         counters[backend]["pattern_matcher_count"] += 1
                         counters[backend]["pattern_matcher_nodes"] += len(m.nodes)
+
+                        # Track per-pattern counts when debug mode is active
+                        if os.environ.get("TORCHINDUCTOR_PATTERN_MATCH_DEBUG"):
+                            if getattr(entry, "pattern_name", None):
+                                pattern_name = entry.pattern_name
+                            else:
+                                # Fallback: use pattern class name + operation target
+                                pattern_class = entry.pattern.__class__.__name__
+                                target = str(node.target) if node.target else "unknown"
+                                pattern_name = f"{pattern_class}_{target}"
+
+                            pattern_key = f"{backend}_pattern_matcher_per_pattern"
+                            counters[pattern_key][pattern_name] += 1
         return count
 
     def clear(self) -> None:
