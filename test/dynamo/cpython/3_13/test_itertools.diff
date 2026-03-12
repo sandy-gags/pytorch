@@ -65,11 +65,20 @@ index 7d5ba727389..2e56dbb028f 100644
  
      def pickletest(self, protocol, it, stop=4, take=1, compare=None):
          """Test that an iterator is the same after pickling, also when part-consumed"""
+@@ -399,7 +429,7 @@ class TestBasicOps(unittest.TestCase):
+         self.assertEqual(len(set(map(id, combinations('abcde', 3)))), 1)
+         self.assertNotEqual(len(set(map(id, list(combinations('abcde', 3))))), 1)
+
+-    @pickle_deprecated
++    # @pickle_deprecated
+     def test_combinations_with_replacement(self):
+         cwr = combinations_with_replacement
+         self.assertRaises(TypeError, cwr, 'abc')       # missing r argument
+
 @@ -454,14 +484,8 @@ class TestBasicOps(unittest.TestCase):
          self.assertEqual(len(set(map(id, cwr('abcde', 3)))), 1)
          self.assertNotEqual(len(set(map(id, list(cwr('abcde', 3))))), 1)
  
--    @pickle_deprecated
      def test_permutations(self):
 -        self.assertRaises(TypeError, permutations)              # too few arguments
 -        self.assertRaises(TypeError, permutations, 'abc', 2, 1) # too many arguments
