@@ -337,7 +337,7 @@ endmacro()
 # Usage:
 #   torch_compile_options(lib_name)
 function(torch_compile_options libname)
-  set_property(TARGET ${libname} PROPERTY CXX_STANDARD 17)
+  set_property(TARGET ${libname} PROPERTY CXX_STANDARD 20)
 
   # until they can be unified, keep these lists synced with setup.py
   if(MSVC)
@@ -387,6 +387,11 @@ function(torch_compile_options libname)
       # -Wno-interference-size only exists in GCC 12+
       if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
         list(APPEND private_compile_options -Wno-interference-size)
+      endif()
+      # GCC 13 has a false positive -Wfree-nonheap-object warning in
+      # std::optional and other standard library types with C++20.
+      if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+        list(APPEND private_compile_options -Wno-free-nonheap-object)
       endif()
     endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
