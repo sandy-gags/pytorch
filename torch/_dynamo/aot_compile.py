@@ -317,7 +317,7 @@ def aot_compile_fullgraph(
     from torch._dynamo.guards import CheckFunctionManager
     from torch._dynamo.package import SourceInfo
     from torch._dynamo.utils import dynamo_timed, get_metrics_context
-    from torch._guards import TracingContext
+    from torch._guards import compile_context, CompileContext, TracingContext
 
     args, kwargs = example_inputs
 
@@ -368,7 +368,12 @@ def aot_compile_fullgraph(
         )
         tracing_context = TracingContext(backend_input.fake_mode)
         tracing_context.tensor_to_context = backend_input.tensor_to_context
+        # Restore compile context around the backend call so that
+        # trace_structured logs emitted by the backend (e.g. vLLM) carry
+        # the correct compile_id / frame_id.
+        compile_id = graph_capture_output.output_graph.dynamo_compile_id
         with (
+            compile_context(CompileContext(compile_id)) if compile_id else nullcontext(),
             torch._guards.tracing(tracing_context),
             torch._functorch.config.patch(
                 {
