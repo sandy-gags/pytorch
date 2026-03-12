@@ -295,6 +295,21 @@ def launch_build_group_ptrs_from_bases(
     )
     gemm_executor = gemm_cache.get(gemm_cache_key)
 
+    # GroupedGemmKernel uses initial tensors only for dtype/majorness detection
+    # and TMA descriptor creation.
+    # They should represent a single group's shape, not the full concatenated tensor.
+    # Use the group with the largest M so the initial TMA descriptor is never
+    # undersized (matching the CuTeDSL example's smallest-tensor strategy isn't
+    # safe here because packed-tensor slices with M < TILE_M break TMA tiling).
+    offs_cpu = input_a_offs.cpu()
+    group_sizes = torch.diff(offs_cpu, prepend=offs_cpu.new_zeros(1))
+    max_g = int(group_sizes.argmax())
+    max_m = int(group_sizes[max_g])
+    max_m_start = int(offs_cpu[max_g - 1]) if max_g > 0 else 0
+    initial_a = from_dlpack(input_a[max_m_start:max_m_start + max_m].unsqueeze(-1), assumed_align=16)
+    initial_b = from_dlpack(input_b[max_g].unsqueeze(-1), assumed_align=16)
+    initial_c = from_dlpack({{get_output()}}[max_m_start:max_m_start + max_m].unsqueeze(-1), assumed_align=16)
+
     if gemm_executor is None:
         grouped_gemm = GroupedGemmKernel(
             acc_dtype=ACC_DTYPE,
@@ -306,9 +321,9 @@ def launch_build_group_ptrs_from_bases(
 
         gemm_executor = cute.compile(
             grouped_gemm,
-            from_dlpack(input_a.unsqueeze(-1), assumed_align=16),
-            from_dlpack(input_b[0].unsqueeze(-1), assumed_align=16),
-            from_dlpack({{get_output()}}.unsqueeze(-1), assumed_align=16),
+            initial_a,
+            initial_b,
+            initial_c,
             G,
             probs,
             strides,
@@ -322,9 +337,9 @@ def launch_build_group_ptrs_from_bases(
         gemm_cache[gemm_cache_key] = gemm_executor
 
     gemm_executor(
-        from_dlpack(input_a.unsqueeze(-1), assumed_align=16),
-        from_dlpack(input_b[0].unsqueeze(-1), assumed_align=16),
-        from_dlpack({{get_output()}}.unsqueeze(-1), assumed_align=16),
+        initial_a,
+        initial_b,
+        initial_c,
         probs,
         strides,
         ptrs,
