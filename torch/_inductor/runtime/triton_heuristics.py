@@ -2998,7 +2998,7 @@ def pointwise(
                     )
             if torch.xpu.is_available():
                 configs.extend(
-                    [  # intel-xpu-backend-for-triton #5133
+                    [  # intel-xpu-backend-for-triton #5124
                         triton_config_with_settings(size_hints, 32),
                     ]
                 )
@@ -3327,6 +3327,8 @@ def _reduction_configs(
     elif max_autotune_enabled:
         pass  # skip all these cases
     elif reduction_hint == ReductionHint.INNER:
+        if torch.xpu.is_available():
+            configs.append(make_config(64, 64, num_warps=16))
         return configs + [contiguous_config]
     elif reduction_hint == ReductionHint.OUTER:
         return configs + [outer_config]
