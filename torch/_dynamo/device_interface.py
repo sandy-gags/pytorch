@@ -562,7 +562,22 @@ class MpsInterface(DeviceInterface):
             return 0
 
 
+class _lazy_tpu_attr:
+    """Descriptor that lazily resolves Event/Stream from torch.tpu."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __get__(self, obj: object, objtype: type | None = None) -> Any:
+        import torch.tpu
+
+        return getattr(torch.tpu, self.name)
+
+
 class TpuInterface(DeviceInterface):
+    Event = _lazy_tpu_attr("Event")  # type: ignore[assignment]
+    Stream = _lazy_tpu_attr("Stream")  # type: ignore[assignment]
+
     @staticmethod
     def is_bf16_supported(including_emulation: bool = False) -> bool:
         return True
@@ -585,7 +600,33 @@ class TpuInterface(DeviceInterface):
 
     @staticmethod
     def current_device() -> int:
-        return 0
+        import torch.tpu
+
+        return torch.tpu.current_device()
+
+    @staticmethod
+    def device_count() -> int:
+        import torch.tpu
+
+        return torch.tpu.device_count()
+
+    @staticmethod
+    def stream(stream: torch.Stream) -> Any:
+        import torch.tpu
+
+        return torch.tpu.stream(stream)
+
+    @staticmethod
+    def current_stream() -> Any:
+        import torch.tpu
+
+        return torch.tpu.current_stream()
+
+    @staticmethod
+    def set_stream(stream: torch.Stream) -> None:
+        import torch.tpu
+
+        torch.tpu.set_stream(stream)
 
     @staticmethod
     def get_compute_capability(device: torch.types.Device = None) -> str:
@@ -594,14 +635,22 @@ class TpuInterface(DeviceInterface):
     # pyrefly: ignore [bad-override]
     class Worker:
         @staticmethod
+        def set_device(device: int) -> None:
+            caching_worker_current_devices["tpu"] = device
+
+        @staticmethod
+        def current_device() -> int:
+            if "tpu" in caching_worker_current_devices:
+                return caching_worker_current_devices["tpu"]
+            import torch.tpu
+
+            return torch.tpu.current_device()
+
+        @staticmethod
         def get_device_properties(device: torch.types.Device = None) -> Any:
             return namedtuple("TPUProperties", ["multi_processor_count"])(
                 1  # type: ignore[arg-type]
             )
-
-        @staticmethod
-        def current_device() -> int:
-            return 0
 
 
 device_interfaces: dict[str, type[DeviceInterface]] = {}
@@ -634,6 +683,9 @@ def get_registered_device_interfaces() -> Iterable[tuple[str, type[DeviceInterfa
 
 def init_device_reg() -> None:
     global _device_initialized
+
+    import torch.tpu
+
     register_interface_for_device("cuda", CudaInterface)
     for i in range(torch.cuda.device_count()):
         register_interface_for_device(f"cuda:{i}", CudaInterface)
@@ -649,5 +701,7 @@ def init_device_reg() -> None:
     register_interface_for_device("cpu", CpuInterface)
     register_interface_for_device("mps", MpsInterface)
     register_interface_for_device("tpu", TpuInterface)
+    for i in range(torch.tpu.device_count()):
+        register_interface_for_device(f"tpu:{i}", TpuInterface)
 
     _device_initialized = True
