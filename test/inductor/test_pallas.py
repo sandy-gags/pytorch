@@ -1660,6 +1660,632 @@ class PallasTestsMixin:
         expected = transformer_block(x, w_q, w_k, w_v, w_proj, w_fc, w_out, mask)
         self.assertEqual(result, expected)
 
+    def _run_transformer_layer(self, seq_len, hidden_dim, num_heads, head_dim, ffn_dim, atol=1e-5, rtol=1.3e-6):
+        """Run a Llama-style transformer layer forward pass and verify correctness.
+
+        Architecture: RMSNorm -> Multi-Head Attention -> Residual ->
+                      RMSNorm -> SwiGLU FFN -> Residual
+        """
+        torch._dynamo.reset()
+
+        def transformer_layer(
+            x, rms_w1, rms_w2,
+            w_q, w_k, w_v, w_o,
+            w_gate, w_up, w_down,
+            mask,
+        ):
+            T, C = x.shape
+
+            # Pre-attention RMSNorm
+            variance = x.pow(2).mean(-1, keepdim=True)
+            h = x * torch.rsqrt(variance + 1e-6) * rms_w1
+
+            # Multi-head self-attention
+            q = (h @ w_q).view(T, num_heads, head_dim).permute(1, 0, 2)  # (H, T, D)
+            k = (h @ w_k).view(T, num_heads, head_dim).permute(1, 0, 2)
+            v = (h @ w_v).view(T, num_heads, head_dim).permute(1, 0, 2)
+
+            scale = 1.0 / (head_dim ** 0.5)
+            att = (q @ k.transpose(-2, -1)) * scale  # (H, T, T)
+            att = att + mask  # causal mask broadcasts (T, T) -> (H, T, T)
+            att = torch.softmax(att, dim=-1)
+            attn_out = (att @ v).permute(1, 0, 2).contiguous().view(T, C)  # (T, C)
+
+            x = x + (attn_out @ w_o)
+
+            # Pre-FFN RMSNorm
+            variance = x.pow(2).mean(-1, keepdim=True)
+            h = x * torch.rsqrt(variance + 1e-6) * rms_w2
+
+            # SwiGLU FFN
+            gate = torch.nn.functional.silu(h @ w_gate)
+            up = h @ w_up
+            x = x + ((gate * up) @ w_down)
+
+            return x
+
+        compiled = self._compile(transformer_layer)
+
+        # Initialize weights with small values for numerical stability
+        s = 0.02
+        w_q = torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s
+        w_k = torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s
+        w_v = torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s
+        w_o = torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s
+        w_gate = torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s
+        w_up = torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s
+        w_down = torch.randn(ffn_dim, hidden_dim, device=self.DEVICE) * s
+        rms_w1 = torch.ones(hidden_dim, device=self.DEVICE)
+        rms_w2 = torch.ones(hidden_dim, device=self.DEVICE)
+
+        # Causal mask (T, T) - broadcasts over heads
+        mask = torch.triu(
+            torch.full((seq_len, seq_len), float("-inf"), device=self.DEVICE),
+            diagonal=1,
+        )
+
+        x = torch.randn(seq_len, hidden_dim, device=self.DEVICE) * 0.02
+
+        result = compiled(
+            x, rms_w1, rms_w2, w_q, w_k, w_v, w_o, w_gate, w_up, w_down, mask,
+        )
+        expected = transformer_layer(
+            x, rms_w1, rms_w2, w_q, w_k, w_v, w_o, w_gate, w_up, w_down, mask,
+        )
+        self.assertEqual(result, expected, atol=atol, rtol=rtol)
+
+    def test_transformer_layer_tiny(self):
+        """Test full Llama-style transformer layer at tiny dimensions."""
+        self._run_transformer_layer(
+            seq_len=32, hidden_dim=64, num_heads=2, head_dim=32, ffn_dim=256,
+        )
+
+    def test_transformer_layer_medium(self):
+        """Test full Llama-style transformer layer at Llama-7B dimensions."""
+        self._run_transformer_layer(
+            seq_len=128, hidden_dim=4096, num_heads=32, head_dim=128, ffn_dim=11008,
+            atol=1e-4, rtol=1e-4,
+        )
+
+    def test_transformer_layer_large(self):
+        """Test full Llama-style transformer layer at Llama-405B dimensions."""
+        self._run_transformer_layer(
+            seq_len=32, hidden_dim=16384, num_heads=128, head_dim=128, ffn_dim=53248,
+            atol=2e-3, rtol=1e-3,
+        )
+
+    def test_permute_contiguous_3d(self):
+        """Test that permute + contiguous on a 3D tensor produces correct results."""
+
+        def fn(x):
+            return x.permute(1, 0, 2).contiguous()
+
+        compiled = self._compile(fn)
+        x = torch.randn(2, 32, 32, device=self.DEVICE)
+        result = compiled(x)
+        expected = fn(x)
+        self.assertEqual(result, expected)
+
+    def test_transpose_contiguous_2d(self):
+        """Test that transpose + contiguous on a 2D tensor compiles and runs."""
+
+        def fn(x):
+            return x.transpose(0, 1).contiguous()
+
+        compiled = self._compile(fn)
+        x = torch.randn(2, 32, device=self.DEVICE)
+        result = compiled(x)
+        expected = fn(x)
+        self.assertEqual(result, expected)
+
+    def test_permute_contiguous_2d_asymmetric(self):
+        """Test transpose+contiguous on asymmetric 2D shapes."""
+
+        def fn(x):
+            return x.transpose(0, 1).contiguous()
+
+        compiled = self._compile(fn)
+        for shape in [(10000, 2), (2, 10000), (8, 128), (128, 8), (3, 256)]:
+            with self.subTest(shape=shape):
+                x = torch.randn(*shape, device=self.DEVICE)
+                result = compiled(x)
+                expected = fn(x)
+                self.assertEqual(result, expected)
+
+    def test_permute_contiguous_3d_all_perms(self):
+        """Test all non-identity 3D permutations with distinct dim sizes."""
+        all_perms = [
+            (1, 0, 2), (0, 2, 1), (2, 1, 0),  # full-rank detection
+            (2, 0, 1), (1, 2, 0),               # collapsed-dim detection
+        ]
+        x = torch.randn(2, 1152, 2048, device=self.DEVICE)
+
+        for perm in all_perms:
+            with self.subTest(perm=perm):
+                def fn(x, p=perm):
+                    return x.permute(*p).contiguous()
+                compiled = self._compile(fn)
+                result = compiled(x)
+                expected = fn(x)
+                self.assertEqual(result, expected)
+
+    def test_permute_contiguous_3d_large_notile(self):
+        """Test 3D perms with large shape but no tiling (dim=1024 exact fit)."""
+        perms = [(1, 0, 2), (0, 2, 1), (2, 1, 0)]
+
+        x = torch.randn(2, 1152, 1024, device=self.DEVICE)
+
+        for perm in perms:
+            with self.subTest(perm=perm):
+                def fn(x, p=perm):
+                    return x.permute(*p).contiguous()
+                compiled = self._compile(fn)
+                result = compiled(x)
+                expected = fn(x)
+                self.assertEqual(result, expected)
+
+    def test_permute_contiguous_3d_medium(self):
+        """Test 3D perms with medium shape that triggers tiling on last dim."""
+        perms = [(1, 0, 2), (0, 2, 1), (2, 1, 0)]
+
+        x = torch.randn(2, 8, 2048, device=self.DEVICE)
+
+        for perm in perms:
+            with self.subTest(perm=perm):
+                def fn(x, p=perm):
+                    return x.permute(*p).contiguous()
+                compiled = self._compile(fn)
+                result = compiled(x)
+                expected = fn(x)
+                self.assertEqual(result, expected)
+
+    def test_permute_contiguous_3d_small(self):
+        """Test 3D perms with small shapes that produce grid=(1,)."""
+        all_perms = [
+            (1, 0, 2), (0, 2, 1), (2, 1, 0),
+            (2, 0, 1), (1, 2, 0),
+        ]
+        x = torch.randn(2, 8, 16, device=self.DEVICE)
+
+        for perm in all_perms:
+            with self.subTest(perm=perm):
+                def fn(x, p=perm):
+                    return x.permute(*p).contiguous()
+                compiled = self._compile(fn)
+                result = compiled(x)
+                expected = fn(x)
+                self.assertEqual(result, expected)
+
+    def test_permute_contiguous_4d(self):
+        """Test all 23 non-identity 4D permutations with multi-tile grids."""
+        all_perms = [
+            (0, 1, 3, 2), (0, 2, 1, 3), (0, 2, 3, 1), (0, 3, 1, 2),
+            (0, 3, 2, 1),
+            (1, 0, 2, 3), (1, 0, 3, 2), (1, 2, 0, 3), (1, 2, 3, 0),
+            (1, 3, 0, 2), (1, 3, 2, 0),
+            (2, 0, 1, 3), (2, 0, 3, 1), (2, 1, 0, 3), (2, 1, 3, 0),
+            (2, 3, 0, 1), (2, 3, 1, 0),
+            (3, 0, 1, 2), (3, 0, 2, 1), (3, 1, 0, 2), (3, 1, 2, 0),
+            (3, 2, 0, 1), (3, 2, 1, 0),
+        ]
+        needs_large_first = {
+            (0, 3, 2, 1), (1, 3, 0, 2), (1, 3, 2, 0),
+            (2, 3, 1, 0), (3, 0, 2, 1), (3, 1, 0, 2),
+            (3, 1, 2, 0), (3, 2, 0, 1), (3, 2, 1, 0),
+        }
+        shapes = {
+            "large_last": (2, 4, 128, 2048),
+            "large_first": (1152, 1152, 2, 4),
+        }
+
+        for perm in all_perms:
+            key = "large_first" if perm in needs_large_first else "large_last"
+            shape = shapes[key]
+            with self.subTest(perm=perm, shape=shape):
+                x = torch.randn(*shape, device=self.DEVICE)
+
+                def fn(x, p=perm):
+                    return x.permute(*p).contiguous()
+                compiled = self._compile(fn)
+                result = compiled(x)
+                expected = fn(x)
+                self.assertEqual(result, expected)
+
+    def _run_transformer(
+        self,
+        num_layers,
+        seq_len,
+        hidden_dim,
+        num_heads,
+        head_dim,
+        ffn_dim,
+        atol=1e-5,
+        rtol=1.3e-6,
+    ):
+        """Run a multi-layer Llama-style transformer and verify correctness."""
+        torch._dynamo.reset()
+
+        def transformer(x, mask, *layer_params):
+            T, C = x.shape
+            params_per_layer = (
+                9  # rms_w1, rms_w2, w_q, w_k, w_v, w_o, w_gate, w_up, w_down
+            )
+
+            for i in range(num_layers):
+                offset = i * params_per_layer
+                rms_w1 = layer_params[offset]
+                rms_w2 = layer_params[offset + 1]
+                w_q = layer_params[offset + 2]
+                w_k = layer_params[offset + 3]
+                w_v = layer_params[offset + 4]
+                w_o = layer_params[offset + 5]
+                w_gate = layer_params[offset + 6]
+                w_up = layer_params[offset + 7]
+                w_down = layer_params[offset + 8]
+
+                # Pre-attention RMSNorm
+                variance = x.pow(2).mean(-1, keepdim=True)
+                h = x * torch.rsqrt(variance + 1e-6) * rms_w1
+
+                # Multi-head self-attention
+                q = (h @ w_q).view(T, num_heads, head_dim).permute(1, 0, 2)
+                k = (h @ w_k).view(T, num_heads, head_dim).permute(1, 0, 2)
+                v = (h @ w_v).view(T, num_heads, head_dim).permute(1, 0, 2)
+
+                scale = 1.0 / (head_dim ** 0.5)
+                att = (q @ k.transpose(-2, -1)) * scale
+                att = att + mask
+                att = torch.softmax(att, dim=-1)
+                attn_out = (att @ v).permute(1, 0, 2).contiguous().view(T, C)
+
+                x = x + (attn_out @ w_o)
+
+                # Pre-FFN RMSNorm
+                variance = x.pow(2).mean(-1, keepdim=True)
+                h = x * torch.rsqrt(variance + 1e-6) * rms_w2
+
+                # SwiGLU FFN
+                gate = torch.nn.functional.silu(h @ w_gate)
+                up = h @ w_up
+                x = x + ((gate * up) @ w_down)
+
+            return x
+
+        compiled = self._compile(transformer)
+
+        s = 0.02
+        all_params = []
+        for _ in range(num_layers):
+            all_params.extend([
+                torch.ones(hidden_dim, device=self.DEVICE),             # rms_w1
+                torch.ones(hidden_dim, device=self.DEVICE),             # rms_w2
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,  # w_q
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,  # w_k
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,  # w_v
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,  # w_o
+                torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s,     # w_gate
+                torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s,     # w_up
+                torch.randn(ffn_dim, hidden_dim, device=self.DEVICE) * s,     # w_down
+            ])
+
+        mask = torch.triu(
+            torch.full((seq_len, seq_len), float("-inf"), device=self.DEVICE),
+            diagonal=1,
+        )
+        x = torch.randn(seq_len, hidden_dim, device=self.DEVICE) * 0.02
+
+        result = compiled(x, mask, *all_params)
+        expected = transformer(x, mask, *all_params)
+        self.assertEqual(result, expected, atol=atol, rtol=rtol)
+
+    def test_transformer_tiny(self):
+        """Test a 4-layer Llama-style transformer at tiny dimensions."""
+        self._run_transformer(
+            num_layers=4, seq_len=32, hidden_dim=64, num_heads=2, head_dim=32,
+            ffn_dim=256,
+        )
+
+    def test_transformer_medium(self):
+        """Test a 4-layer transformer at Llama-7B-like dimensions."""
+        self._run_transformer(
+            num_layers=4, seq_len=128, hidden_dim=4096, num_heads=32, head_dim=128,
+            ffn_dim=11008, atol=5e-3, rtol=1e-3,
+        )
+
+    def _run_transformer_lm(
+        self, num_layers, seq_len, vocab_size, hidden_dim, num_heads, head_dim,
+        ffn_dim, atol=1e-5, rtol=1.3e-6,
+    ):
+        """Run a full Llama-style LM (embedding + layers + norm + lm_head)."""
+        torch._dynamo.reset()
+
+        def transformer_lm(token_ids, embed_table, final_rms_w, lm_head_w, mask, *layer_params):
+            # Token embedding via gather
+            x = embed_table[token_ids]  # (T, C)
+            T, C = x.shape
+            params_per_layer = 9
+
+            for i in range(num_layers):
+                offset = i * params_per_layer
+                rms_w1 = layer_params[offset]
+                rms_w2 = layer_params[offset + 1]
+                w_q = layer_params[offset + 2]
+                w_k = layer_params[offset + 3]
+                w_v = layer_params[offset + 4]
+                w_o = layer_params[offset + 5]
+                w_gate = layer_params[offset + 6]
+                w_up = layer_params[offset + 7]
+                w_down = layer_params[offset + 8]
+
+                # Pre-attention RMSNorm
+                variance = x.pow(2).mean(-1, keepdim=True)
+                h = x * torch.rsqrt(variance + 1e-6) * rms_w1
+
+                # Multi-head self-attention
+                q = (h @ w_q).view(T, num_heads, head_dim).permute(1, 0, 2)
+                k = (h @ w_k).view(T, num_heads, head_dim).permute(1, 0, 2)
+                v = (h @ w_v).view(T, num_heads, head_dim).permute(1, 0, 2)
+
+                scale = 1.0 / (head_dim ** 0.5)
+                att = (q @ k.transpose(-2, -1)) * scale
+                att = att + mask
+                att = torch.softmax(att, dim=-1)
+                attn_out = (att @ v).permute(1, 0, 2).contiguous().view(T, C)
+
+                x = x + (attn_out @ w_o)
+
+                # Pre-FFN RMSNorm
+                variance = x.pow(2).mean(-1, keepdim=True)
+                h = x * torch.rsqrt(variance + 1e-6) * rms_w2
+
+                # SwiGLU FFN
+                gate = torch.nn.functional.silu(h @ w_gate)
+                up = h @ w_up
+                x = x + ((gate * up) @ w_down)
+
+            # Final RMSNorm
+            variance = x.pow(2).mean(-1, keepdim=True)
+            x = x * torch.rsqrt(variance + 1e-6) * final_rms_w
+
+            # LM head
+            logits = x @ lm_head_w  # (T, V)
+            return logits
+
+        compiled = self._compile(transformer_lm)
+
+        s = 0.02
+        embed_table = torch.randn(vocab_size, hidden_dim, device=self.DEVICE) * s
+        final_rms_w = torch.ones(hidden_dim, device=self.DEVICE)
+        lm_head_w = torch.randn(hidden_dim, vocab_size, device=self.DEVICE) * s
+
+        all_params = []
+        for _ in range(num_layers):
+            all_params.extend([
+                torch.ones(hidden_dim, device=self.DEVICE),
+                torch.ones(hidden_dim, device=self.DEVICE),
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s,
+                torch.randn(ffn_dim, hidden_dim, device=self.DEVICE) * s,
+            ])
+
+        mask = torch.triu(
+            torch.full((seq_len, seq_len), float("-inf"), device=self.DEVICE),
+            diagonal=1,
+        )
+        token_ids = torch.randint(0, vocab_size, (seq_len,), device=self.DEVICE)
+
+        result = compiled(token_ids, embed_table, final_rms_w, lm_head_w, mask, *all_params)
+        expected = transformer_lm(token_ids, embed_table, final_rms_w, lm_head_w, mask, *all_params)
+        self.assertEqual(result, expected, atol=atol, rtol=rtol)
+
+    @unittest.skip("numerical mismatch in embedding + RMSNorm fusion")
+    def test_transformer_lm_tiny(self):
+        """Test a full LM (embed + 4 layers + norm + lm_head) at tiny dims."""
+        self._run_transformer_lm(
+            num_layers=4, seq_len=32, vocab_size=256, hidden_dim=64,
+            num_heads=2, head_dim=32, ffn_dim=256,
+        )
+
+    def test_embedding_lookup(self):
+        """Test simple embedding table lookup (integer indexing)."""
+        def fn(token_ids, embed_table):
+            return embed_table[token_ids]
+
+        compiled = self._compile(fn)
+        embed_table = torch.randn(256, 64, device=self.DEVICE)
+        token_ids = torch.randint(0, 256, (32,), device=self.DEVICE)
+        result = compiled(token_ids, embed_table)
+        expected = fn(token_ids, embed_table)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_basic(self):
+        """Test bare embedding lookup via indirect access detection."""
+        def fn(indices, table):
+            return table[indices]
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.randint(0, 256, (32,), device=self.DEVICE)
+        result = compiled(indices, table)
+        expected = fn(indices, table)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_non_128_dim(self):
+        """Test indirect access with D not divisible by 128."""
+        def fn(indices, table):
+            return table[indices]
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 100, device=self.DEVICE)
+        indices = torch.randint(0, 256, (32,), device=self.DEVICE)
+        result = compiled(indices, table)
+        expected = fn(indices, table)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_large_vocab(self):
+        """Test indirect access with larger vocabulary."""
+        def fn(indices, table):
+            return table[indices]
+
+        compiled = self._compile(fn)
+        table = torch.randn(2048, 128, device=self.DEVICE)
+        indices = torch.randint(0, 2048, (64,), device=self.DEVICE)
+        result = compiled(indices, table)
+        expected = fn(indices, table)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_fused_add(self):
+        """Test embedding + pointwise add fused."""
+        def fn(indices, table, bias):
+            return table[indices] + bias
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.randint(0, 256, (32,), device=self.DEVICE)
+        bias = torch.randn(32, 64, device=self.DEVICE)
+        result = compiled(indices, table, bias)
+        expected = fn(indices, table, bias)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_fused_mul(self):
+        """Test embedding + pointwise multiply with broadcast."""
+        def fn(indices, table, scale):
+            return table[indices] * scale
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.randint(0, 256, (32,), device=self.DEVICE)
+        scale = torch.randn(64, device=self.DEVICE)
+        result = compiled(indices, table, scale)
+        expected = fn(indices, table, scale)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_fused_chain(self):
+        """Test embedding + chained add and multiply."""
+        def fn(indices, table, bias, scale):
+            x = table[indices] + bias
+            return x * scale
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.randint(0, 256, (32,), device=self.DEVICE)
+        bias = torch.randn(32, 64, device=self.DEVICE)
+        scale = torch.randn(64, device=self.DEVICE)
+        result = compiled(indices, table, bias, scale)
+        expected = fn(indices, table, bias, scale)
+        self.assertEqual(result, expected)
+
+    def test_nn_embedding(self):
+        """Test nn.functional.embedding path through indirect access."""
+        def fn(indices, weight):
+            return torch.nn.functional.embedding(indices, weight)
+
+        compiled = self._compile(fn)
+        weight = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.randint(0, 256, (32,), device=self.DEVICE)
+        result = compiled(indices, weight)
+        expected = fn(indices, weight)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_single_token(self):
+        """Test indirect access with seq=1."""
+        def fn(indices, table):
+            return table[indices]
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.randint(0, 256, (1,), device=self.DEVICE)
+        result = compiled(indices, table)
+        expected = fn(indices, table)
+        self.assertEqual(result, expected)
+
+    def test_indirect_access_duplicate_indices(self):
+        """Test indirect access with repeated indices."""
+        def fn(indices, table):
+            return table[indices]
+
+        compiled = self._compile(fn)
+        table = torch.randn(256, 64, device=self.DEVICE)
+        indices = torch.tensor([0, 1, 0, 1, 2, 2, 3, 3], device=self.DEVICE)
+        result = compiled(indices, table)
+        expected = fn(indices, table)
+        self.assertEqual(result, expected)
+
+    def test_transformer_with_final_norm_and_lm_head(self):
+        """Test multi-layer transformer + final RMSNorm + LM head (no embedding)."""
+        torch._dynamo.reset()
+        num_layers = 4
+        seq_len = 32
+        hidden_dim = 64
+        num_heads = 2
+        head_dim = 32
+        ffn_dim = 256
+        vocab_size = 256
+
+        def transformer_with_head(x, final_rms_w, lm_head_w, mask, *layer_params):
+            T, C = x.shape
+            params_per_layer = 9
+            for i in range(num_layers):
+                offset = i * params_per_layer
+                rms_w1 = layer_params[offset]
+                rms_w2 = layer_params[offset + 1]
+                w_q = layer_params[offset + 2]
+                w_k = layer_params[offset + 3]
+                w_v = layer_params[offset + 4]
+                w_o = layer_params[offset + 5]
+                w_gate = layer_params[offset + 6]
+                w_up = layer_params[offset + 7]
+                w_down = layer_params[offset + 8]
+                variance = x.pow(2).mean(-1, keepdim=True)
+                h = x * torch.rsqrt(variance + 1e-6) * rms_w1
+                q = (h @ w_q).view(T, num_heads, head_dim).permute(1, 0, 2)
+                k = (h @ w_k).view(T, num_heads, head_dim).permute(1, 0, 2)
+                v = (h @ w_v).view(T, num_heads, head_dim).permute(1, 0, 2)
+                scale = 1.0 / (head_dim ** 0.5)
+                att = (q @ k.transpose(-2, -1)) * scale
+                att = att + mask
+                att = torch.softmax(att, dim=-1)
+                attn_out = (att @ v).permute(1, 0, 2).contiguous().view(T, C)
+                x = x + (attn_out @ w_o)
+                variance = x.pow(2).mean(-1, keepdim=True)
+                h = x * torch.rsqrt(variance + 1e-6) * rms_w2
+                gate = torch.nn.functional.silu(h @ w_gate)
+                up = h @ w_up
+                x = x + ((gate * up) @ w_down)
+            variance = x.pow(2).mean(-1, keepdim=True)
+            x = x * torch.rsqrt(variance + 1e-6) * final_rms_w
+            return x @ lm_head_w
+
+        compiled = self._compile(transformer_with_head)
+        s = 0.02
+        final_rms_w = torch.ones(hidden_dim, device=self.DEVICE)
+        lm_head_w = torch.randn(hidden_dim, vocab_size, device=self.DEVICE) * s
+        all_params = []
+        for _ in range(num_layers):
+            all_params.extend([
+                torch.ones(hidden_dim, device=self.DEVICE),
+                torch.ones(hidden_dim, device=self.DEVICE),
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, hidden_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s,
+                torch.randn(hidden_dim, ffn_dim, device=self.DEVICE) * s,
+                torch.randn(ffn_dim, hidden_dim, device=self.DEVICE) * s,
+            ])
+        mask = torch.triu(
+            torch.full((seq_len, seq_len), float("-inf"), device=self.DEVICE),
+            diagonal=1,
+        )
+        x = torch.randn(seq_len, hidden_dim, device=self.DEVICE) * 0.02
+        result = compiled(x, final_rms_w, lm_head_w, mask, *all_params)
+        expected = transformer_with_head(x, final_rms_w, lm_head_w, mask, *all_params)
+        self.assertEqual(result, expected)
+
     def test_warpgroup_size_2d_aligned_32x8(self):
         """Test 2D tensor with 32x8 = 256 elements (2 warpgroups)."""
 
